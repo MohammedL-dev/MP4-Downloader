@@ -1,0 +1,41 @@
+# Byte-compiled / optimized / cache files
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+test_results/
+test_data/
+
+# Bundled runtimes and browsers (do not commit to GitHub)
+python/
+browsers/
+browser_profile/
+browser_profile_111477/
+
+# Database and local state
+*.db
+*.db-wal
+*.db-shm
+cooldown_state.json
+session.json
+settings.json
+plan_111477.json
+setup_done.flag
+
+# Archives and logs
+*.rar
+*.zip
+*.tar.gz
+*.log
+*.tmp
+
+# Cache and downloads
+index_cache/
+downloads/
+
+# Secrets / local configs
+tmdb_config.json
+
+# IDEs
+.vscode/
+.idea/

@@ -1,0 +1,3 @@
+playwright
+requests
+pywebview>=5.0

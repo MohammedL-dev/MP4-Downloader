@@ -1,0 +1,1033 @@
+﻿# ROLE: Senior Software Architect, Python Engineer & Product Designer
+
+You are working on my existing application: **WitAnime Downloader**.
+
+Your mission is to transform it from a downloader into a polished, intelligent media download manager.
+
+You must work directly with the existing source code. Do not create a separate demo application, rewrite the project from scratch, or simply give me recommendations. I want you to IMPLEMENT the features, integrate them into the existing application, and verify that they work.
+
+You have permission to make architectural improvements when necessary, provided you preserve existing functionality and compatibility.
+
+---
+
+# 1. FIRST: UNDERSTAND THE EXISTING PROJECT
+
+Before modifying anything:
+
+1. Inspect the entire project structure.
+2. Read the README and understand how users currently operate the application.
+3. Study the Python backend and download engines.
+4. Study the frontend HTML, CSS and JavaScript.
+5. Understand how the frontend communicates with the Python backend.
+6. Study the settings and persistence system.
+7. Inspect the existing automated tests and test fixtures.
+8. Identify existing reusable functionality before implementing anything new.
+
+Important existing components include:
+
+- `app.py`: application entry point.
+- `app_backend.py`: Python backend and frontend bridge.
+- `ui/index.html`: main interface.
+- `ui/app.js`: frontend application logic.
+- `ui/styles.css`: interface styling.
+- `witanime_dl.py`: WitAnime download engine.
+- `wit_search.py`: WitAnime search.
+- `index_dl.py`: 111477 download engine.
+- `index_core.py`: release parsing, version grouping and selection logic.
+- `gui_index.py`: 111477 GUI-related functionality.
+- `tmdb_client.py`: TMDB integration.
+- `tmdb_match.py`: TMDB matching.
+- `tests/`: existing automated tests.
+
+These are starting points, not a complete list. Inspect the actual project before deciding where changes belong.
+
+## Critical rules
+
+- Preserve both existing download sources.
+- Preserve TMDB search and matching.
+- Preserve existing download settings.
+- Preserve command-line functionality.
+- Preserve existing folder naming and organization options.
+- Preserve resume, retry, extraction and failure-handling behavior.
+- Do not break existing user settings.
+- Do not remove working features to make room for new ones.
+- Do not duplicate functionality that already exists.
+- Do not replace a working download engine with a new implementation unnecessarily.
+
+If functionality already exists internally but is not accessible through the GUI, expose and integrate it instead of rebuilding it.
+
+For example, `index_core.py` already contains Smallest, Balanced and Best selection profiles. Investigate how to expose this functionality properly in the interface.
+
+---
+
+# 2. PRODUCT VISION
+
+The application should become an intelligent media manager with seven major capabilities:
+
+1. Smart download profiles.
+2. Persistent download queue.
+3. Watchlist and automatic new-episode detection.
+4. Downloaded media library.
+5. Subtitle management.
+6. Plex and Jellyfin integration.
+7. Unified search.
+
+The application should feel like one cohesive product, not several independent tools.
+
+A user should be able to:
+
+- Discover anime, movies and TV shows.
+- Select the correct source and release.
+- Configure their download preferences.
+- Add multiple downloads to a queue.
+- Leave the program working independently.
+- Automatically detect new episodes of tracked shows.
+- Monitor their downloaded media.
+- Identify missing episodes.
+- Organize their collection.
+- Manage subtitles.
+- Send completed media to their media server.
+
+The experience should be simple for normal users while providing advanced controls for experienced users.
+
+---
+
+# 3. FEATURE ONE: SMART DOWNLOAD PROFILES
+
+## Objective
+
+Give users an easy way to choose the release that best matches their preferences without manually understanding every codec, release group or technical specification.
+
+## Required profiles
+
+### Balanced
+- Prefer 1080p when available.
+- Prefer efficient codecs such as x265 when appropriate.
+- Balance quality and file size.
+- Prefer consistent release groups across a season when possible.
+
+### Best Quality
+- Prefer the highest available resolution.
+- Prefer better source quality.
+- Do not prioritize small file sizes.
+- Respect user-selected audio and language preferences.
+
+### Smallest Size
+- Prefer smaller files.
+- Respect a configurable minimum resolution.
+- Do not select releases below the user's quality requirements.
+
+## Custom preferences
+
+Allow users to configure:
+
+- Preferred resolution.
+- Minimum resolution.
+- Preferred codec.
+- Preferred container format.
+- Preferred audio language.
+- Preferred release groups.
+- Whether consistent releases across a season are preferred.
+
+## Important behavior
+
+The selection engine must explain its decision.
+
+For example:
+
+"Selected: 1080p WEB-DL x265"
+
+"Reason: Matches your preferred resolution, codec and size profile."
+
+If no release satisfies all preferences, show the closest available alternatives rather than silently selecting an unsuitable version.
+
+Never assume that the largest file is always the best quality.
+
+Use the existing release parsing and selection logic wherever possible.
+
+## Acceptance criteria
+
+- Users can choose profiles from the GUI.
+- Profiles work with 111477 release selection.
+- Existing manual version selection continues working.
+- User preferences persist after restarting.
+- Missing preferences have sensible defaults.
+- Existing selection tests remain valid.
+
+---
+
+# 4. FEATURE TWO: PERSISTENT DOWNLOAD QUEUE
+
+## Objective
+
+Allow users to prepare multiple downloads and let the application process them automatically.
+
+This is one of the most important features.
+
+## Interface
+
+Create a dedicated Queue section.
+
+Each queue item should display:
+
+- Poster when available.
+- Media title.
+- Source.
+- Selected season and episodes.
+- Selected version.
+- Download progress.
+- Current status.
+- Downloaded size when available.
+- Error information when applicable.
+
+## Queue operations
+
+Users must be able to:
+
+- Add a new download.
+- Pause a queued item.
+- Resume an item.
+- Cancel an active item.
+- Remove a pending item.
+- Retry a failed item.
+- Move items up and down.
+- Change download priority.
+- Clear completed items.
+- Retry all eligible failed items.
+
+Do not let a queue action accidentally delete an already downloaded media file.
+
+## Download scheduling
+
+Implement a reliable queue scheduler.
+
+Default behavior:
+
+- One active download job at a time.
+- Process jobs in queue order.
+- Start the next job automatically when the previous one finishes.
+- Allow configurable concurrency only if the underlying engines safely support it.
+
+Do not simply start multiple existing download engines simultaneously. They may share browser profiles, cookies, temporary files, or other resources.
+
+Investigate these constraints first.
+
+## Persistence
+
+The queue must survive:
+
+- Closing the application.
+- Restarting Windows.
+- Application crashes.
+- Temporary internet interruptions.
+
+Use a durable persistence mechanism appropriate to the existing architecture. SQLite is a good default if the project has no suitable existing database.
+
+Persist:
+
+- Queue item ID.
+- Media information.
+- Source.
+- Selected episodes and versions.
+- Destination.
+- Status.
+- Progress information when recoverable.
+- Creation time.
+- Last update.
+- Error details.
+- Retry count.
+
+When the application starts again, recover interrupted jobs safely.
+
+Do not assume an interrupted job can always resume. Use the capabilities of the corresponding download engine.
+
+## Failure handling
+
+If an episode fails:
+
+- Record the failure.
+- Continue with other episodes where safe.
+- Preserve completed files.
+- Allow retrying only the failed episodes.
+- Avoid downloading duplicates.
+
+Do not mark a job complete until all requested work has been accounted for.
+
+## Acceptance criteria
+
+- Multiple jobs can be queued.
+- Jobs execute according to priority.
+- Queue survives application restart.
+- Failed jobs can be retried.
+- Existing download progress and logs continue working.
+- The current download engines remain functional.
+
+---
+
+# 5. FEATURE THREE: WATCHLIST AND AUTOMATIC EPISODE DETECTION
+
+## Objective
+
+Allow users to follow anime and TV shows and discover new episodes automatically.
+
+## Watchlist interface
+
+Create a dedicated Watchlist page.
+
+Each item should display:
+
+- Poster.
+- Title.
+- Media type.
+- Source.
+- Last checked time.
+- Latest detected episode.
+- Number of new episodes.
+- Tracking status.
+
+## Watchlist actions
+
+Users should be able to:
+
+- Add a show from existing search results.
+- Remove a show from their watchlist.
+- Check a show manually.
+- Check all shows.
+- Enable or disable automatic checking.
+- Configure preferred quality and audio language per show.
+- Choose whether new episodes are automatically queued or require approval.
+
+## Automatic detection
+
+Implement a configurable checking system.
+
+When checking a tracked show:
+
+1. Resolve the saved show identity.
+2. Check the appropriate source.
+3. Retrieve available episode information.
+4. Compare against previously known episodes.
+5. Identify new episodes.
+6. Avoid duplicates.
+7. Update the watchlist.
+8. Notify the user.
+
+Do not repeatedly download entire directory listings unnecessarily.
+
+Reuse existing caches and discovery mechanisms wherever possible.
+
+## Important safeguards
+
+- Respect source rate limits.
+- Use conservative check intervals.
+- Never repeatedly retry after a rate-limit ban.
+- Do not assume that episode numbers are always sequential.
+- Handle specials and season numbering carefully.
+- Do not confuse two shows with similar names.
+- If a show can no longer be resolved, mark it for attention rather than silently changing its identity.
+
+Use stable source identifiers and TMDB IDs when available.
+
+## Notifications
+
+Show in-app notifications when:
+
+- New episodes are detected.
+- An automatic queue operation succeeds.
+- A check fails.
+- A tracked show requires attention.
+
+## Acceptance criteria
+
+- Watchlist persists after restart.
+- Manual checks work.
+- Automatic checks work without blocking the interface.
+- Duplicate episodes are not added.
+- Users can control automatic queue behavior.
+- Checking respects website rate limits.
+
+---
+
+# 6. FEATURE FOUR: DOWNLOADED MEDIA LIBRARY
+
+## Objective
+
+Turn the application into a manager for the user's local media collection.
+
+## Interface
+
+Create a Library page with three main categories:
+
+- Anime.
+- TV Shows.
+- Movies.
+
+Display media using poster cards with:
+
+- Poster.
+- Title.
+- Year when available.
+- Media type.
+- Downloaded episode count.
+- Completion status.
+
+Include search, sorting and filtering.
+
+## Library scanner
+
+Implement a scanner that can inspect user-selected media directories.
+
+It should:
+
+1. Find supported video files.
+2. Identify media titles.
+3. Detect season and episode numbers.
+4. Group episodes into shows and seasons.
+5. Match metadata when possible.
+6. Identify missing episodes when the expected episode list is available.
+7. Update the library without duplicating entries.
+
+Do not rely exclusively on exact filenames.
+
+Support common naming patterns such as:
+
+- Show - S01E01.mkv
+- Show.S01E01.1080p.mkv
+- Show Season 1 Episode 1.mkv
+- E01 - Episode Name.mkv
+
+Support common video containers including MKV and MP4.
+
+## Missing episode detection
+
+For each show, display something like:
+
+Season 1: 22 / 25 episodes downloaded.
+
+Show which episodes are missing.
+
+Provide an action to search for missing episodes and add them to the queue.
+
+Do not automatically download missing episodes without user permission unless the user has explicitly enabled that behavior.
+
+## Library management
+
+Allow users to:
+
+- Open the media folder.
+- Refresh the library.
+- Rescan selected folders.
+- Filter incomplete shows.
+- View season and episode details.
+- Identify duplicate files.
+- See media file sizes.
+- See the total library size.
+
+## Safety
+
+The scanner must be read-only by default.
+
+Never rename, move or delete existing files automatically.
+
+If file organization is offered, show a preview and require confirmation before modifying files.
+
+## Acceptance criteria
+
+- Existing downloaded media can be scanned.
+- Files are grouped correctly.
+- Missing episodes are identified where reliable data exists.
+- The library persists.
+- Scanning does not freeze the interface.
+- Existing files are never modified without permission.
+
+---
+
+# 7. FEATURE FIVE: SUBTITLE MANAGEMENT
+
+## Objective
+
+Make finding and managing subtitles part of the download workflow.
+
+## Preferences
+
+Allow users to configure:
+
+- Preferred subtitle languages.
+- Secondary subtitle languages.
+- Whether to download external subtitles automatically.
+- Whether to preserve embedded subtitles.
+- Preferred subtitle formats.
+
+## Functionality
+
+The subtitle system should:
+
+1. Inspect available embedded subtitle tracks when supported.
+2. Identify subtitle languages.
+3. Find matching external subtitles through a reliable, authorized subtitle provider when configured.
+4. Associate subtitles with the correct episode and release.
+5. Download supported formats such as SRT and ASS.
+6. Save subtitles beside the corresponding video.
+7. Use consistent filenames.
+
+Example:
+
+Show - S01E01.mkv
+
+Show - S01E01.en.srt
+
+Show - S01E01.ar.srt
+
+## Important safeguards
+
+- Never attach an incorrectly matched subtitle.
+- Compare episode identity and release information where possible.
+- Clearly distinguish embedded from external subtitles.
+- If no suitable subtitle exists, tell the user.
+- Do not make the entire download fail because a subtitle is unavailable.
+- Do not silently overwrite existing subtitle files.
+
+Do not invent a subtitle API or assume a provider is available. Investigate legitimate provider options and their actual API requirements before integration.
+
+## Acceptance criteria
+
+- Users can configure preferred languages.
+- Supported embedded tracks can be identified.
+- External subtitle functionality works with a real configured provider.
+- Subtitle filenames are correct.
+- Missing subtitles do not interrupt video downloads.
+
+---
+
+# 8. FEATURE SIX: PLEX AND JELLYFIN INTEGRATION
+
+## Objective
+
+Make completed downloads immediately usable in the user's media server.
+
+The application already supports media-server-style folder organization. Build on that foundation.
+
+## Integration settings
+
+Allow users to configure:
+
+- Server type: Plex or Jellyfin.
+- Server address.
+- API token or API key.
+- Optional library selection.
+- Automatic library refresh.
+
+Store credentials securely using an appropriate Windows credential-storage mechanism. Do not put tokens in frontend JavaScript, logs or ordinary settings files.
+
+## Functionality
+
+After successful downloads:
+
+- Organize files using the configured folder structure.
+- Use consistent show, season and episode naming.
+- Generate metadata files when useful and supported.
+- Preserve existing posters and artwork where possible.
+- Trigger a media library refresh through the supported server API.
+
+## Manual controls
+
+Provide:
+
+- Test connection.
+- Refresh library now.
+- Enable or disable automatic refresh.
+- Choose which library to refresh.
+
+## Error handling
+
+If the server is offline:
+
+- Do not fail the download.
+- Notify the user.
+- Allow a manual retry.
+- Preserve the completed media.
+
+Never assume that a server connection succeeded without checking the actual response.
+
+## Acceptance criteria
+
+- Users can test their connection.
+- Credentials are protected.
+- Library refresh works with the selected server.
+- Downloads remain successful when the server is unavailable.
+- Existing folder organization remains compatible.
+
+---
+
+# 9. FEATURE SEVEN: UNIFIED SEARCH
+
+## Objective
+
+Make searching for content easier by providing one unified discovery experience.
+
+Currently, users select between WitAnime and 111477.
+
+I want a more cohesive search interface.
+
+## Interface
+
+Create one main search bar.
+
+Users can search for:
+
+- Anime.
+- Movies.
+- TV shows.
+
+Display results with:
+
+- Poster.
+- Title.
+- Original title.
+- Year.
+- Media type.
+- Source availability.
+- Short description.
+
+## Source selection
+
+When a result is selected, show the available sources.
+
+For example:
+
+Demon Slayer
+
+Available sources:
+- WitAnime.
+- 111477.
+
+The user chooses the desired source.
+
+Do not assume that the same title on two websites represents the same release or episode set.
+
+## Important architecture
+
+Keep source-specific logic separate.
+
+Do not combine unrelated scraping logic into one large function.
+
+Use a unified result model that adapts the different source responses into a consistent frontend representation.
+
+TMDB should remain the metadata and discovery layer, not be treated as a source of downloadable media.
+
+Preserve existing TMDB matching behavior and manual folder selection.
+
+## Search improvements
+
+- Debounce search input.
+- Avoid unnecessary requests.
+- Use caching.
+- Show loading and empty states.
+- Show source-specific errors.
+- Allow manual source selection.
+- Preserve the existing direct-link workflows.
+
+If a source is unavailable, results from the other source should remain usable.
+
+## Acceptance criteria
+
+- One search interface works.
+- Both existing sources remain accessible.
+- Source selection is clear.
+- Existing search workflows continue working.
+- No incorrect automatic source matching.
+
+---
+
+# 10. UI AND UX REQUIREMENTS
+
+The application already has a modern HTML interface.
+
+Improve it without unnecessarily changing its visual identity.
+
+The result should feel like a polished desktop application.
+
+## Main navigation
+
+Introduce a clean navigation structure:
+
+- Discover
+- Queue
+- Watchlist
+- Library
+- Settings
+
+Do not overcrowd the main screen.
+
+## Design principles
+
+- Consistent spacing.
+- Clear typography.
+- Reusable components.
+- Smooth but restrained transitions.
+- Useful empty states.
+- Clear loading states.
+- Clear error states.
+- Good visual hierarchy.
+- Responsive layouts.
+- Consistent iconography.
+- Accessible controls.
+
+Use the existing design system and CSS variables where possible.
+
+Do not introduce a large frontend framework unless there is a compelling technical reason.
+
+## User experience
+
+A user should always understand:
+
+- What the program is doing.
+- What is currently downloading.
+- What is waiting.
+- What has failed.
+- What action is available next.
+
+Long-running operations must never freeze the interface.
+
+All backend communication must provide appropriate success and failure responses.
+
+---
+
+# 11. ARCHITECTURE AND ENGINEERING REQUIREMENTS
+
+This is a critical part of the task.
+
+## Backend
+
+Keep responsibilities separated.
+
+Use appropriate services or modules for:
+
+- Queue management.
+- Watchlist management.
+- Library scanning.
+- Subtitle management.
+- Media-server integration.
+- Unified search.
+
+Avoid turning `app_backend.py` into an enormous file containing every new feature.
+
+Keep the existing download engines independent.
+
+## Frontend
+
+Create reusable UI components and avoid unnecessary duplication.
+
+Maintain a clean boundary between:
+
+- UI state.
+- Persistent data.
+- Backend operations.
+- Download engine execution.
+
+Validate all frontend-to-backend inputs.
+
+Do not trust frontend data.
+
+## Persistence
+
+Inspect the existing settings system first.
+
+Use a database where relational records and reliable updates are needed.
+
+SQLite is preferred for queue, watchlist and library metadata unless an existing solution is clearly more appropriate.
+
+Implement schema versioning and safe migrations.
+
+Never erase or reset existing settings during migration.
+
+## Threading and asynchronous operations
+
+- Never run long network requests on the GUI thread.
+- Never block the frontend while scanning media.
+- Prevent duplicate background jobs.
+- Handle application shutdown safely.
+- Ensure queue operations are synchronized.
+- Avoid race conditions when multiple actions target the same download.
+
+## Security
+
+- Protect API keys and credentials.
+- Validate file paths.
+- Prevent path traversal.
+- Avoid shell command injection.
+- Do not expose internal filesystem paths unnecessarily.
+- Do not log passwords, cookies or tokens.
+- Respect website rate limits and access restrictions.
+- Never bypass CAPTCHA or other access controls.
+
+---
+
+# 12. IMPLEMENTATION STRATEGY
+
+Do not attempt all seven features in one uncontrolled rewrite.
+
+Implement in the following phases.
+
+## Phase 0 — Audit and architecture
+
+- Inspect all existing functionality.
+- Identify reusable code.
+- Identify potential regressions.
+- Design the new architecture.
+- Establish the database and migration approach.
+- Document the implementation plan.
+
+Then begin implementation. Do not stop after producing the plan.
+
+## Phase 1 — Smart profiles and queue
+
+Implement:
+
+1. GUI access to existing smart selection profiles.
+2. Custom selection preferences.
+3. Persistent queue.
+4. Queue interface.
+5. Safe sequential scheduling.
+6. Retry and recovery.
+
+This phase must be fully functional before moving forward.
+
+## Phase 2 — Watchlist
+
+Implement:
+
+1. Watchlist storage.
+2. Watchlist interface.
+3. Manual checking.
+4. New episode detection.
+5. Configurable automatic checking.
+6. Automatic or approval-based queueing.
+7. Notifications.
+
+## Phase 3 — Media library
+
+Implement:
+
+1. Folder selection.
+2. Media scanning.
+3. Episode recognition.
+4. Library interface.
+5. Missing episode detection.
+6. Queue integration.
+
+## Phase 4 — Subtitle manager
+
+Implement:
+
+1. Subtitle preferences.
+2. Embedded track inspection.
+3. External provider integration.
+4. Subtitle matching.
+5. Correct naming and organization.
+
+## Phase 5 — Plex and Jellyfin
+
+Implement:
+
+1. Server configuration.
+2. Secure credential storage.
+3. Connection testing.
+4. Library refresh.
+5. Automatic refresh after completed downloads.
+
+## Phase 6 — Unified search
+
+Implement:
+
+1. Unified discovery interface.
+2. Normalized search results.
+3. Source availability.
+4. Source selection.
+5. Existing workflow integration.
+
+## Phase 7 — Final integration and polish
+
+- Integrate navigation.
+- Improve notifications.
+- Review all settings.
+- Check application startup and shutdown.
+- Check performance.
+- Run regression tests.
+- Update documentation.
+- Verify packaging and Windows compatibility.
+
+---
+
+# 13. TESTING REQUIREMENTS
+
+Testing is mandatory.
+
+The project already contains a test suite. Preserve and expand it.
+
+Run the existing tests before making changes and establish a baseline.
+
+For every new feature, add automated tests.
+
+Test at least:
+
+### Queue
+- Adding jobs.
+- Removing pending jobs.
+- Job ordering.
+- Sequential execution.
+- Failure handling.
+- Retry behavior.
+- Restart recovery.
+- Duplicate prevention.
+
+### Watchlist
+- Adding and removing shows.
+- Detecting new episodes.
+- Duplicate episode prevention.
+- Rate-limit handling.
+- Failed checks.
+- Automatic queue integration.
+
+### Library
+- Different filename patterns.
+- Episode recognition.
+- Duplicate detection.
+- Missing episode detection.
+- Invalid folders.
+- Large library scanning.
+
+### Subtitles
+- Language detection.
+- Correct episode matching.
+- Missing subtitles.
+- Existing subtitle protection.
+- Provider errors.
+
+### Plex/Jellyfin
+- Valid credentials.
+- Invalid credentials.
+- Server unavailable.
+- Successful refresh.
+- Failed refresh.
+
+### Unified search
+- TMDB results.
+- Multiple source results.
+- Missing source results.
+- Failed source requests.
+- Manual source selection.
+
+Use mocks and fixtures for external websites and APIs.
+
+Do not make the automated test suite depend on live websites.
+
+Run:
+
+`python -m unittest discover -s tests`
+
+Also run any existing project-specific QA commands you discover.
+
+Fix regressions before considering implementation complete.
+
+---
+
+# 14. WINDOWS COMPATIBILITY AND DELIVERY
+
+This application targets Windows 10 and Windows 11.
+
+Preserve:
+
+- Existing startup scripts.
+- Existing setup and repair scripts.
+- Existing packaging behavior.
+- WebView2 compatibility.
+- Classic GUI fallback.
+- Browser configuration.
+- Existing requirements and installation workflow.
+
+If new dependencies are introduced:
+
+- Justify each dependency.
+- Add it to the correct requirements file.
+- Ensure the installation process installs it.
+- Verify that the packaged application can import and use it.
+
+Do not assume a feature works just because it runs in your development environment.
+
+Verify the Windows-specific behavior wherever possible.
+
+---
+
+# 15. WORKING RULES
+
+Follow these rules throughout the project:
+
+1. Do the actual implementation, not just planning.
+2. Read existing code before modifying it.
+3. Prefer extending working functionality over replacing it.
+4. Do not create fake features or decorative controls that do nothing.
+5. Do not use hardcoded sample data in production.
+6. Do not silently ignore errors.
+7. Do not swallow exceptions without logging useful information.
+8. Do not break backward compatibility without a compelling reason.
+9. Do not delete user data.
+10. Do not overwrite existing downloads without explicit permission.
+11. Do not claim something is complete until it has been implemented and tested.
+12. Keep the application usable after every phase.
+13. If an external service requires credentials, implement a clear configuration flow.
+14. If an integration cannot be completed because of an unavailable API or dependency, explain the limitation honestly and complete the parts that can be implemented.
+15. Make reasonable technical decisions without constantly asking me questions.
+
+If you encounter a difficult architectural decision, evaluate alternatives and choose the most reliable solution.
+
+Before any destructive operation, request approval.
+
+---
+
+# 16. DEFINITION OF DONE
+
+The project is complete only when:
+
+- All seven features are implemented or their explicitly documented external dependencies are clearly identified.
+- The new functionality is integrated into the actual application.
+- The UI is polished and consistent.
+- Existing download engines still work.
+- Existing settings are preserved.
+- Queue and watchlist data survive application restarts.
+- No duplicate or accidental downloads are created.
+- The library scanner does not modify user files unexpectedly.
+- External integrations fail gracefully.
+- The existing and new automated tests pass.
+- Windows startup and packaging remain functional.
+- Documentation is updated.
+
+---
+
+# 17. FINAL REPORT
+
+At the end, provide a concise but detailed report containing:
+
+1. Features successfully implemented.
+2. New files created.
+3. Existing files modified.
+4. Database schema and migrations introduced.
+5. Dependencies added.
+6. Tests executed and their results.
+7. Any remaining limitations.
+8. Any features requiring external credentials.
+9. Instructions for launching and testing the new version.
+
+Separate fully implemented features from partially implemented features.
+
+Never report a feature as complete merely because its UI exists.
+
+**FINAL OBJECTIVE:**
+
+I want WitAnime Downloader to evolve into a complete, intelligent media management application.
+
+I care much more about useful functionality, reliability and a great user experience than unnecessary complexity or cosmetic changes.
+
+Make it feel like a product people would genuinely want to use every day.
+
+Start by auditing the actual project, then implement the features phase by phase. Do not stop at recommendations or architecture diagrams.

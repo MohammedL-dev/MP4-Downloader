@@ -1,0 +1,1795 @@
+"""
+app_backend.py - everything the new window needs, with NO GUI toolkit inside.
+
+  * Settings        : settings.json (same keys as the old Tk window, so saved preferences survive)
+  * JobTracker      : turns the plain-text output of witanime_dl.py / index_dl.py into structured progress
+  * Api             : the object the HTML front-end talks to (pywebview js_api, or the dev server)
+
+The downloading engines (witanime_dl.py, index_dl.py, index_core.py) are NOT changed: like the old
+window, this module starts them as separate processes and reads what they print.
+"""
+import codecs
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import importlib.util
+from pathlib import Path
+
+import index_core as ic
+import tmdb_client
+import wit_search
+from witanime_gui import (APP_DIR, BROWSER_CHOICES, HOSTS, IS_WIN, NO_WINDOW, URL_RE, LineFeeder,
+                          console_python, kill_tree)
+import db
+import security
+from profiles import UserPreferences, select_best_version
+from queue_manager import QueueManager
+from watchlist_manager import WatchlistManager
+from library_manager import LibraryManager
+from subtitle_manager import SubtitleManager, inspect_embedded_subtitles
+from mediaserver_client import MediaServerClient
+from unified_search import UnifiedSearch
+
+
+APP_VERSION = "2.0"
+SETTINGS_PATH = Path(os.environ.get("WITDL_SETTINGS") or (APP_DIR / "settings.json"))
+SCRIPT_WIT = Path(os.environ.get("WITDL_ENGINE_WIT") or (APP_DIR / "witanime_dl.py"))
+SCRIPT_IDX = Path(os.environ.get("WITDL_ENGINE_IDX") or (APP_DIR / "index_dl.py"))
+PLAN_FILE = APP_DIR / "plan_111477.json"
+SESSION_FILE = Path(os.environ.get("WITDL_SESSION") or (APP_DIR / "session.json"))
+SESSION_VERSION = 1
+
+DEFAULT_PRIORITY = ["mediafire", "workupload", "gofile", "wahmi", "mp4upload", "hexload"]
+SERVER_INFO = {
+    "mediafire": ("Mediafire", "Starts right away.", False),
+    "workupload": ("Workupload", "Starts right away.", False),
+    "gofile": ("Gofile", "Starts right away. No percentage while downloading.", False),
+    "wahmi": ("Wahmi", "Makes you wait about 60 seconds first. Other episodes keep going meanwhile.", False),
+    "mp4upload": ("Mp4upload", "Experimental", True),
+    "hexload": ("Hexload", "Experimental", True),
+}
+NAMING = {"clean": "{show} - S{season:02}E{episode:02}{ext}", "original": "original"}
+CATEGORY_LABELS = {"tvs": "TV series", "kdrama": "Korean drama", "asiandrama": "Asian drama",
+                   "movies": "Movie", "misc": "Other"}
+
+DEFAULTS = {
+    "source": "wit", "theme": "light",
+    # WitAnime
+    "wit_query": "", "url": "", "wit_mode": "onward", "start": "", "end": "", "quality": "FHD", "allow_lower": False,
+    "server_checks": {k: (k not in ("mp4upload", "hexload")) for k in DEFAULT_PRIORITY},
+    "server_priority": DEFAULT_PRIORITY, "parallel": 3, "unzip": True, "keep_zip": False,
+    "links_only": False, "detailed": False, "show_browser": False, "browser": "auto",
+    "dir": str(Path.home() / "Downloads" / "WitAnime"),
+    # 111477
+    "idx_query": "", "idx_category": "auto", "idx_naming": NAMING["clean"], "idx_layout": "flat",
+    "dir_idx": str(Path.home() / "Downloads" / "Series"),
+    "idx_links_only": False, "idx_detailed": False,
+    "auto_audio_check": False,
+    # Smart Profiles & Preferences
+    "profile": "balanced",
+    "pref_min_res": 720,
+    "pref_target_res": 1080,
+    "pref_codec": "x265",
+    "pref_container": "mkv",
+    "pref_audio": "",
+    "pref_groups": [],
+    "pref_consistent": True,
+    # Subtitles
+    "sub_auto": False,
+    "sub_langs": ["en", "ar"],
+    "sub_provider": "opensubtitles",
+    "sub_api_key_enc": "",
+    # Media Server
+    "ms_type": "plex",
+    "ms_url": "",
+    "ms_token_enc": "",
+    "ms_library_id": "",
+    "ms_auto_refresh": False,
+    # Library Folders
+    "lib_folders": [str(Path.home() / "Downloads" / "WitAnime"), str(Path.home() / "Downloads" / "Series")],
+}
+
+# old window stored the priority as the label of a drop-down; map it to the new ordered list
+_OLD_ORDERS = {
+    "Mediafire, Workupload, Gofile, Wahmi": DEFAULT_PRIORITY,
+    "Workupload first": ["workupload", "mediafire", "gofile", "wahmi", "mp4upload", "hexload"],
+    "Gofile first": ["gofile", "mediafire", "workupload", "wahmi", "mp4upload", "hexload"],
+    "Wahmi first": ["wahmi", "mediafire", "workupload", "gofile", "mp4upload", "hexload"],
+}
+
+# ---------------------------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------------------------
+def save_error_text(e):
+    """Short, actionable, path-free explanation of why settings.json could not be written."""
+    import errno
+    if isinstance(e, PermissionError):
+        return "Permission denied: the settings file or its folder is read-only. Move the program to a folder you can write to."
+    if isinstance(e, FileNotFoundError):
+        return "The folder for the settings file no longer exists."
+    if getattr(e, "errno", None) == errno.ENOSPC or "no space" in str(e).lower():
+        return "The disk is full, so the settings could not be saved."
+    return f"The settings could not be written to disk ({type(e).__name__})."
+
+
+class Settings:
+    save_error = ""                      # "" = the last write succeeded; otherwise why it failed
+
+    def __init__(self, path=SETTINGS_PATH):
+        self.path, self.lock = Path(path), threading.Lock()
+        self.data = self._load()
+
+    def _load(self):
+        try:
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                saved = {}
+        except Exception:
+            saved = {}
+        d = json.loads(json.dumps(DEFAULTS))
+        d.update({k: v for k, v in saved.items() if k in DEFAULTS or k in ("idx_layout",)})
+        d["server_checks"] = {**DEFAULTS["server_checks"], **(saved.get("server_checks") or {})}
+        if "server_priority" not in saved and saved.get("server_order") in _OLD_ORDERS:
+            d["server_priority"] = list(_OLD_ORDERS[saved["server_order"]])
+        pr = [s for s in d["server_priority"] if s in DEFAULT_PRIORITY]
+        d["server_priority"] = pr + [s for s in DEFAULT_PRIORITY if s not in pr]
+        if "wit_mode" not in saved:
+            d["wit_mode"] = "range" if (str(saved.get("start", "")).strip() or str(saved.get("end", "")).strip()) else "onward"
+        try:
+            d["parallel"] = max(1, min(8, int(d["parallel"])))
+        except Exception:
+            d["parallel"] = 3
+        if d["quality"] not in ("FHD", "HD", "SD"):
+            d["quality"] = "FHD"
+        if d["source"] not in ("wit", "idx"):
+            d["source"] = "wit"
+        if d["theme"] not in ("light", "dark", "system"):
+            d["theme"] = "light"
+        self._extra = {k: v for k, v in saved.items() if k not in d}      # keep unknown keys untouched
+        return d
+
+    def update(self, patch):
+        with self.lock:
+            for k, v in (patch or {}).items():
+                if k in DEFAULTS:
+                    self.data[k] = v
+            tmp = self.path.with_suffix(".tmp")
+            try:
+                tmp.write_text(json.dumps({**self._extra, **self.data}, indent=1, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(self.path)          # atomic: the old file stays intact if anything above fails
+                self.save_error = ""
+            except Exception as e:
+                self.save_error = save_error_text(e)
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            # In-memory values always reflect what the person just chose for this session; `save_error` says whether they reached the disk.
+            return dict(self.data)
+
+    def snapshot(self):
+        with self.lock:
+            return json.loads(json.dumps(self.data))
+
+
+# ---------------------------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------------------------
+def pretty_title(slug):
+    s = re.sub(r"[-_]+", " ", slug or "").strip()
+    return " ".join(w.capitalize() if w.islower() else w for w in s.split()) or slug
+
+
+def fmt_size(n):
+    return ic.fmt_size(n) if n else ""
+
+
+def _nearest_existing(p: Path):
+    p = p.expanduser()
+    while not p.exists():
+        if p.parent == p:
+            return None
+        p = p.parent
+    return p
+
+
+_BAD_PATH = re.compile(r'[<>"|?*\x00-\x1f]')
+
+
+def validate_folder(path):
+    path = (path or "").strip()
+    if not path:
+        return {"ok": False, "message": "Choose a folder where the files will be saved."}
+    p = Path(path).expanduser()
+    tail = str(p)[2:] if IS_WIN and re.match(r"^[A-Za-z]:", str(p)) else str(p)
+    if _BAD_PATH.search(tail):
+        return {"ok": False, "message": "This folder name contains characters Windows does not allow."}
+    if p.exists() and not p.is_dir():
+        return {"ok": False, "message": "That path is a file, not a folder."}
+    base = _nearest_existing(p)
+    if base is None or not base.is_dir():
+        return {"ok": False, "message": "That drive or location does not exist."}
+    if not os.access(str(base), os.W_OK):
+        return {"ok": False, "message": "You do not have permission to save files here."}
+    try:
+        free = shutil.disk_usage(str(base)).free
+    except OSError:
+        free = None
+    exists = p.exists()
+    return {"ok": True, "exists": exists, "free": free, "free_text": fmt_size(free) if free else "",
+            "message": ("" if exists else "This folder does not exist yet - it will be created.")}
+
+
+def ep_tag(it):
+    """Same tag the 111477 engine prints in '[EP S01E01]' (kept in sync with index_dl.ep_tag)."""
+    if it.get("episode") is None:
+        return "FILE"
+    t = f"S{(it.get('season') or 0):02}E{it['episode']:02}"
+    if it.get("episode_end") and it["episode_end"] != it["episode"]:
+        t += f"-E{it['episode_end']:02}"
+    return t
+
+
+def compress(nums):
+    out, i = [], 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(f"E{nums[i]:02}" if i == j else f"E{nums[i]:02}-E{nums[j]:02}")
+        i = j + 1
+    return ", ".join(out)
+
+
+# ---------------------------------------------------------------------------------------------
+# Output -> structured progress
+# ---------------------------------------------------------------------------------------------
+STAGES = {
+    "preparing": "Preparing",
+    "searching": "Searching for download links",
+    "contacting": "Contacting server",
+    "countdown": "Waiting for server",
+    "downloading": "Downloading",
+    "extracting": "Extracting",
+    "verifying": "Verifying download",    # Improvement 10
+}
+FRIENDLY_RESULT = {
+    "DEAD": "The file has been removed from the download server.",
+    "NOT AVAILABLE": "This quality is not offered on the servers you selected.",
+    "NOT FOUND": "The episode page does not exist on the website.",
+    "FAILED": "Every selected server failed for this episode.",
+    "TIMEOUT": "The server took too long to answer.",
+    "ERROR": "Something went wrong with this episode.",
+    "STOPPED": "Stopped before it finished.",
+    "NOSPACE": "There was not enough free disk space.",
+}
+_RES_RE = re.compile(r"^(?:\[EP (?P<ep>\S+)\])?\s*-> (?P<st>[A-Z][A-Z ]*[A-Z]|[a-z][^:(]*?)(?:: (?P<d>.*)| \((?P<mb>\d+) MB\))?\s*$")
+_PROG_RE = re.compile(r"(\d+(?:\.\d+)?)\s*MB\s*(?:(\d+(?:\.\d+)?)\s*%)?")
+
+
+def friendly_failure(status, detail):
+    low = (detail or "").lower()
+    if "1015" in low or "rate limited" in low:
+        return "The website is limiting requests. Wait about an hour before trying again."
+    if "disk" in low and ("full" in low or "space" in low):
+        return "There was not enough free disk space."
+    if "browser window" in low and "closed" in low:
+        return "The browser window was closed during the download."
+    if "robot check" in low:
+        return "A robot check was not completed in time."
+    if "no internet" in low or "did not answer" in low:
+        return "The website did not answer. Check your internet connection."
+    if "could not unzip" in low:
+        return "Downloaded, but the ZIP file could not be extracted. The ZIP was kept."
+    if "permission denied" in low:
+        return "Windows would not let the program write to this folder."
+    return FRIENDLY_RESULT.get(status, "This episode could not be downloaded.")
+
+
+class JobTracker:
+    """Feed it the engine's output line by line; ask it for a JSON-friendly snapshot."""
+
+    def __init__(self, source, title, quality_label, dest, episodes=None, links_only=False, subtitle=""):
+        self.lock = threading.RLock()
+        self.source, self.title, self.subtitle = source, title, subtitle
+        self.quality_label, self.dest, self.links_only = quality_label, str(dest), links_only
+        self.eps, self.order = {}, []
+        for e in (episodes or []):
+            self.add_episode(e["id"], e["label"], e.get("size"), e.get("title", ""))
+        self.current = None
+        self.stage = "preparing"
+        self.stage_text = "Preparing"
+        self.robot = False
+        self.browser_visible = None
+        self.status = "running"
+        self.stopping = False
+        self.exit_code = None
+        self.errors = []
+        self.disk_full = False
+        self.log, self.seq = [], 0
+        self.started, self.ended = time.time(), None
+        self.samples = []              # (time, MB) of the file being downloaded now
+        self.mb = self.percent = self.speed = None
+        self.links_note = ""
+
+    # -- building blocks --------------------------------------------------------------------------
+    def add_episode(self, ep_id, label, size=None, title=""):
+        if ep_id not in self.eps:
+            self.eps[ep_id] = {"id": ep_id, "label": label, "title": title, "status": "pending", "stage": "",
+                               "detail": "", "friendly": "", "server": "", "size": size or None}
+            self.order.append(ep_id)
+
+    def _ep(self, ep_id):
+        if ep_id not in self.eps:
+            self.add_episode(ep_id, f"Episode {ep_id}")
+        return self.eps[ep_id]
+
+    def _set_current(self, ep_id, stage="searching"):
+        self.current = ep_id
+        e = self._ep(ep_id)
+        if e["status"] in ("pending", "active"):
+            e["status"] = "active"
+        self._stage(stage, ep_id)
+
+    def _stage(self, code, ep_id=None, text=None):
+        ep_id = ep_id or self.current
+        self.stage = code
+        self.stage_text = text or STAGES.get(code, code)
+        if ep_id and ep_id in self.eps and self.eps[ep_id]["status"] in ("pending", "active"):
+            self.eps[ep_id]["stage"] = code
+            self.eps[ep_id]["stage_text"] = self.stage_text
+        if code != "downloading":
+            self.samples, self.mb, self.percent, self.speed = [], None, None, None
+
+    def _finish_ep(self, ep_id, status, detail=""):
+        e = self._ep(ep_id)
+        status = status.strip()
+        e["detail"] = detail or ""
+        m = re.match(r"^(\w+)/(\w+):", detail or "")
+        if m:
+            e["server"] = m.group(2)
+        if status in ("OK", "SKIPPED") and "could not unzip" in (detail or "").lower():
+            e["status"], e["friendly"] = "attention", friendly_failure("OK", detail)
+        elif status == "OK":
+            e["status"] = "completed"
+        elif status == "SKIPPED":
+            e["status"], e["friendly"] = "skipped", "Already downloaded earlier."
+        elif status == "STOPPED":
+            e["status"], e["friendly"] = "stopped", friendly_failure(status, detail)
+        else:
+            e["status"], e["friendly"] = "failed", friendly_failure(status.upper(), detail)
+        e["stage"] = ""
+        if self.current == ep_id:
+            self.robot = False
+            self.samples, self.mb, self.percent, self.speed = [], None, None, None
+        return e
+
+    # -- feeding ------------------------------------------------------------------------------------
+    def feed_line(self, line):
+        with self.lock:
+            self.seq += 1
+            self.log.append((self.seq, line))
+            if len(self.log) > 3000:
+                del self.log[:500]
+            self._parse(line)
+
+    def feed_progress(self, text):
+        with self.lock:
+            m = _PROG_RE.search(text)
+            if m:
+                self.robot = False
+                if self.stage != "downloading":
+                    self._stage("downloading")
+                mb = float(m.group(1))
+                now = time.time()
+                self.mb = mb
+                self.percent = float(m.group(2)) if m.group(2) else None
+                self.samples = [(t, v) for t, v in self.samples if now - t <= 6] + [(now, mb)]
+                if len(self.samples) >= 2 and self.samples[-1][0] - self.samples[0][0] >= 1.0 \
+                        and self.samples[-1][1] >= self.samples[0][1]:
+                    dt = self.samples[-1][0] - self.samples[0][0]
+                    self.speed = (self.samples[-1][1] - self.samples[0][1]) / dt      # MB per second
+                if self.current:
+                    e = self._ep(self.current)
+                    e["mb"], e["percent"] = self.mb, self.percent
+            elif "saving the file" in text.lower() and self.current:
+                self._stage("downloading")
+
+    def _parse(self, line):
+        s = line.rstrip()
+        t = s.strip()
+        low = t.lower()
+        if not t or set(t) <= set("=-"):
+            return
+        # engine headers ---------------------------------------------------------------------------
+        m = re.match(r"Anime: (\S+) \| episodes (\d+)-(\d+) \| quality (\S+)", t)
+        if m and self.source == "wit":
+            lo, hi = int(m.group(2)), int(m.group(3))
+            for n in range(lo, min(hi, lo + 999) + 1):
+                self.add_episode(str(n), f"Episode {n}")
+            self._stage("searching", None, "Getting ready")
+            return
+        if t.startswith(("Show:", "Saving to:")):
+            return
+        # per-episode lines --------------------------------------------------------------------------
+        m = re.match(r"^\[EP (\S+)\]\s*(.*)$", s)
+        if m:
+            ep_id, rest = m.group(1), m.group(2).strip()
+            rl = rest.lower()
+            r = _RES_RE.match("-> " + rest[3:]) if rest.startswith("->") else None
+            if r:
+                self._finish_ep(ep_id, r.group("st"), r.group("d") or "")
+                return
+            if self.source == "wit":
+                if rest == "":
+                    self.robot = False
+                    self._set_current(ep_id, "searching")
+                elif "trying the next server" in rl:
+                    self._set_current(ep_id, "searching")
+                elif "timer finished" in rl or rl.startswith("downloading"):
+                    self._set_current(ep_id, "downloading")
+                    self.robot = False
+                elif re.match(r"wahmi (ok|failed|dead|timeout|error)", rl):
+                    pass                                    # the final "-> STATUS" line says the same
+            else:
+                if "not enough free space" in rl:
+                    self.disk_full = True
+                    self._finish_ep(ep_id, "NOSPACE", rest)
+                    return
+                if rl.startswith("->"):
+                    return
+                self.robot = False
+                self._set_current(ep_id, "downloading")
+                if rest and rest != "link saved":
+                    self._ep(ep_id)["file"] = rest
+            return
+        # lines that belong to the current episode ---------------------------------------------------
+        r = _RES_RE.match(s.lstrip()) if t.startswith("->") else None
+        if r and self.current:
+            st, d = r.group("st"), r.group("d") or ""
+            if "disk is full" in st.lower() or "disk is full" in low:
+                self.disk_full = True
+                self._finish_ep(self.current, "NOSPACE", "the disk is full")
+            elif st == "link saved":
+                self._finish_ep(self.current, "OK", "link saved")
+            else:
+                self._finish_ep(self.current, st if st.isupper() else st.upper(), d or (f"{r.group('mb')} MB" if r.group("mb") else ""))
+            return
+        if "already downloaded, skipping" in low and self.current:
+            self._finish_ep(self.current, "SKIPPED", s.strip())
+            return
+        if re.match(r"trying \S+ / \S+", t) and self.current:
+            q, srv = re.match(r"trying (\S+) / (\S+)", t).groups()
+            self._ep(self.current)["server"] = srv
+            self._ep(self.current)["quality_used"] = q
+            self._stage("contacting", None, f"Contacting {SERVER_INFO.get(srv, (srv,))[0]}")
+            return
+        if "wahmi countdown started" in low or "waiting for the wahmi countdown" in low:
+            self._stage("countdown", None, "Waiting for server (Wahmi countdown, about 60 s)")
+            return
+        if "downloading (no progress bar" in low or low.startswith("downloading"):
+            self.robot = False
+            self._stage("downloading")
+            return
+        if "unzipping" in low:
+            self._stage("extracting")
+            return
+        if "robot check" in low or "opened for you" in low:
+            self.robot = True
+            return
+        if t.startswith("[browser window:"):
+            self.browser_visible = "shown" in low
+            return
+        if "stopped by user" in low:
+            self.stopping = True
+            return
+        if "starting the browser" in low:
+            self._stage("preparing", None, "Starting the browser")
+            return
+        if low.startswith(("error:", "unexpected error", "could not", "no internet", "cannot save",
+                           "the link must", "not enough free space for everything")):
+            if not low.startswith("not enough free space for everything"):
+                self.errors.append(t)
+            return
+        if low.startswith("stopped: the disk is full"):
+            self.disk_full = True
+
+    # -- finish ---------------------------------------------------------------------------------------
+    def finish(self, code, stopped=False):
+        """Improvement 8: Every operation ends in an explicit terminal state."""
+        with self.lock:
+            self.exit_code, self.ended, self.robot = code, time.time(), False
+            self.samples, self.mb, self.percent, self.speed = [], None, None, None
+            for e in self.eps.values():
+                if e["status"] == "active":
+                    e["status"], e["stage"] = "stopped", ""
+                    e["friendly"] = "Stopped before it finished."
+                elif e["status"] == "pending" and code is not None and code != 0 and not stopped and not self.stopping:
+                    # Improvement 8: pending episodes after a crash get a clear status
+                    e["status"], e["stage"] = "stopped", ""
+                    e["friendly"] = "The download engine stopped before reaching this episode."
+            c = self.counts()
+            if stopped or self.stopping and code not in (0,):
+                self.status = "stopped"
+            elif self.links_only and code == 0:
+                self.status = "completed"
+            elif c["failed"] or c["attention"] or c["stopped"] or self.disk_full:
+                self.status = "needs_attention" if (c["completed"] or c["skipped"]) else "failed"
+            elif code not in (0, None):
+                self.status = "failed"
+            elif c["pending"] and c["total"]:
+                self.status = "needs_attention"
+            else:
+                self.status = "completed"
+            self.stage, self.stage_text = "done", {
+                "completed": "Completed", "needs_attention": "Finished - some episodes need attention",
+                "failed": "Failed", "stopped": "Stopped"}[self.status]
+            self.current = None
+
+    def counts(self):
+        c = {"total": len(self.eps), "completed": 0, "skipped": 0, "failed": 0, "attention": 0,
+             "stopped": 0, "active": 0, "pending": 0}
+        for e in self.eps.values():
+            c[e["status"]] += 1
+        return c
+
+    def headline_error(self):
+        if not self.errors:
+            return None
+        raw = self.errors[-1]
+        return {"friendly": friendly_failure("ERROR", raw) if friendly_failure("ERROR", raw) != FRIENDLY_RESULT["ERROR"]
+                else "The download stopped because of a problem.", "technical": raw}
+
+    def snapshot(self, log_from=0):
+        with self.lock:
+            c = self.counts()
+            done = c["completed"] + c["skipped"] + c["failed"] + c["attention"] + c["stopped"]
+            cur = self.eps.get(self.current) if self.current else None
+            waiting = [e["id"] for e in self.eps.values() if e["status"] == "active" and e.get("stage") == "countdown"
+                       and e["id"] != self.current]
+            return {
+                "source": self.source, "title": self.title, "subtitle": self.subtitle,
+                "quality": self.quality_label, "dest": self.dest, "links_only": self.links_only,
+                "status": self.status, "stage": self.stage, "stage_text": self.stage_text,
+                "current": self.current, "current_label": cur["label"] if cur else None,
+                "episodes": [dict(self.eps[i]) for i in self.order], "counts": c, "done": done,
+                "robot_check": self.robot, "browser_visible": self.browser_visible,
+                "mb": self.mb, "percent": self.percent,
+                "speed": round(self.speed, 2) if self.speed is not None else None,
+                "waiting_countdown": waiting, "error": self.headline_error(), "disk_full": self.disk_full,
+                "started": self.started, "ended": self.ended, "exit_code": self.exit_code,
+                "log": [[n, l] for n, l in self.log if n > log_from], "seq": self.seq,
+            }
+
+
+# ---------------------------------------------------------------------------------------------
+# One engine process (download or helper) with a reader thread
+# ---------------------------------------------------------------------------------------------
+class EngineProc:
+    def __init__(self, cmd, on_line, on_progress, on_exit, env_extra=None):
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        if (APP_DIR / "browsers").exists() or "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
+            env["PLAYWRIGHT_BROWSERS_PATH"] = str(APP_DIR / "browsers")
+        env.update(env_extra or {})
+        self.proc = subprocess.Popen(cmd, cwd=str(APP_DIR), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+        self.on_exit = on_exit
+        self.feeder = LineFeeder(on_line, on_progress)
+        self.killed = False
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        dec = codecs.getincrementaldecoder("utf-8")("replace")
+        try:
+            while True:
+                chunk = os.read(self.proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                self.feeder.feed(dec.decode(chunk))
+            self.feeder.feed(dec.decode(b"", final=True))
+            if self.feeder.line.strip():
+                self.feeder._newline()
+        except Exception as e:
+            self.feeder.on_line(f"[reader error] {e}")
+        code = self.proc.wait()
+        for f in (self.proc.stdout, self.proc.stdin):
+            try:
+                f.close()
+            except Exception:
+                pass
+        self.on_exit(code, self.killed)
+
+    def send(self, text):
+        try:
+            self.proc.stdin.write(text.encode())
+            self.proc.stdin.flush()
+            return True
+        except Exception:
+            return False
+
+    def kill(self):
+        self.killed = True
+        kill_tree(self.proc)
+
+
+# ---------------------------------------------------------------------------------------------
+# The API the front-end calls
+# ---------------------------------------------------------------------------------------------
+class Api:
+    """Every public method returns a JSON-friendly dict and never raises."""
+
+    def __init__(self, window_getter=None):
+        self.settings = Settings()
+        self._get_window = window_getter or (lambda: None)
+        self._lock = threading.RLock()
+        self.job = None            # JobTracker of the last/current download
+        self.job_proc = None
+        self.helper = {"id": 0, "kind": None, "running": False, "message": "", "robot_check": False,
+                       "done": False, "result": None}
+        self.helper_proc = None
+        self.helper_log = []
+        self.idx = {"data": None, "scope": None, "versions": [], "order": [], "absolute": False, "num_season": None,
+                    "audio": {}, "tried": set(), "failed": set(), "checking": False}
+        self._tmp = Path(tempfile.mkdtemp(prefix="witanime_"))
+        self.queue_mgr = QueueManager(post_complete_hook=self._on_download_complete)
+        self.watchlist_mgr = WatchlistManager(queue_mgr=self.queue_mgr)
+        self.watchlist_mgr.start_auto_checker()
+        self.library_mgr = LibraryManager()
+        self.unified_search_service = UnifiedSearch()
+
+    # ------------------------------------------------------------------------------------------ app
+    def _guard(fn):
+        def wrapper(self, *a, **k):
+            try:
+                return fn(self, *a, **k)
+            except Exception as e:      # the UI must never see a Python traceback
+                return {"ok": False, "error": f"Unexpected problem: {e}"}
+        wrapper.__name__ = fn.__name__
+        wrapper.__doc__ = fn.__doc__
+        return wrapper
+
+    def _setup_problem(self, script):
+        missing = [n for n in ("playwright", "requests") if importlib.util.find_spec(n) is None]
+        if missing or not Path(script).exists():
+            return ("Some program parts are missing (" + ", ".join(missing or [Path(script).name]) +
+                    "). Close the program and start it with 'Start WitAnime Downloader.bat' (or run 'Repair setup.bat').")
+        return None
+
+    @_guard
+    def get_state(self):
+        st = self.settings.snapshot()
+        return {"ok": True, "settings": st, "version": APP_VERSION, "is_windows": IS_WIN, "app_dir": str(APP_DIR),
+                "naming": NAMING, "defaults": {k: DEFAULTS[k] for k in ("server_checks", "server_priority", "parallel", "unzip")},
+                "servers": [{"id": k, "label": SERVER_INFO[k][0], "note": SERVER_INFO[k][1],
+                             "experimental": SERVER_INFO[k][2]} for k in DEFAULT_PRIORITY],
+                "browsers": [{"id": v, "label": l} for l, v in BROWSER_CHOICES],
+                "setup_problem": self._setup_problem(SCRIPT_WIT) or self._setup_problem(SCRIPT_IDX),
+                "busy": self._busy()}
+
+    @_guard
+    def save_settings(self, patch):
+        st = self.settings.update(patch)
+        return {"ok": True, "settings": st, "saved": not self.settings.save_error, "save_error": self.settings.save_error}
+
+    @_guard
+    def reset_settings(self):
+        with self.settings.lock:
+            self.settings.data = json.loads(json.dumps(DEFAULTS))
+        st = self.settings.update({})
+        return {"ok": True, "settings": st, "saved": not self.settings.save_error, "save_error": self.settings.save_error}
+
+    @_guard
+    def validate_folder(self, path):
+        return {"ok": True, **validate_folder(path)}
+
+    @_guard
+    def validate_wit_url(self, url):
+        m = URL_RE.search((url or "").strip())
+        if not m:
+            return {"ok": True, "valid": False}
+        slug, ep = m.group(1), int(m.group(2))
+        return {"ok": True, "valid": True, "slug": slug, "title": pretty_title(slug), "episode": ep}
+
+    @_guard
+    def paste(self):
+        """Read the clipboard on the Python side (works even where the web view blocks clipboard access)."""
+        text = ""
+        try:
+            if IS_WIN:
+                r = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                                   capture_output=True, text=True, timeout=6, creationflags=NO_WINDOW,
+                                   encoding="utf-8", errors="replace")
+                text = (r.stdout or "").strip()
+            else:
+                for cmd in (["wl-paste", "-n"], ["xclip", "-selection", "clipboard", "-o"], ["pbpaste"]):
+                    if shutil.which(cmd[0]):
+                        text = subprocess.run(cmd, capture_output=True, text=True, timeout=4).stdout.strip()
+                        break
+        except Exception:
+            text = ""
+        return {"ok": bool(text), "text": text.splitlines()[0].strip() if text else ""}
+
+    @_guard
+    def browse_folder(self, current=""):
+        w = self._get_window()
+        if w is None:
+            return {"ok": False, "error": "No window"}
+        import webview
+        start = current if current and Path(current).expanduser().exists() else str(Path.home())
+        res = w.create_file_dialog(webview.FOLDER_DIALOG, directory=start)
+        if res:
+            return {"ok": True, "path": str(res[0] if isinstance(res, (list, tuple)) else res)}
+        return {"ok": False, "cancelled": True}
+
+    @_guard
+    def open_folder(self, path):
+        target = Path(path or ".").expanduser()
+        base = target if target.exists() else _nearest_existing(target)
+        if base is None:
+            return {"ok": False, "error": "That folder does not exist yet."}
+        if IS_WIN:
+            os.startfile(str(base))   # noqa
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(base)])
+        else:
+            subprocess.Popen(["xdg-open", str(base)])
+        return {"ok": True, "opened": str(base)}
+
+    # ------------------------------------------------------------------------------------- polling
+    def _busy(self):
+        return bool((self.job_proc and self.job and self.job.status == "running") or self.helper["running"])
+
+    @_guard
+    def poll(self, log_from=0):
+        with self._lock:
+            helper = dict(self.helper)
+            audio = {k: dict(v) for k, v in self._audio_view().items()}
+        job = self.job.snapshot(log_from) if self.job else None
+        # Improvement 4: include cooldown status for both sources
+        import cooldown as _cd
+        cd_wit = _cd.cooldown_info("witanime.site")
+        cd_idx = _cd.cooldown_info("111477.xyz")
+        cooldowns = {}
+        if cd_wit:
+            cooldowns["wit"] = {"remaining": cd_wit["remaining"], "reason": cd_wit.get("reason", ""),
+                                "estimated": cd_wit.get("estimated", True)}
+        if cd_idx:
+            cooldowns["idx"] = {"remaining": cd_idx["remaining"], "reason": cd_idx.get("reason", ""),
+                                "estimated": cd_idx.get("estimated", True)}
+        # Include active queue tracker if available and no manual job is running
+        active_q_tracker = self.queue_mgr.active_tracker if hasattr(self, "queue_mgr") else None
+        if not job and active_q_tracker:
+            job = active_q_tracker.snapshot(log_from)
+
+        queue_items = self.queue_mgr.get_all() if hasattr(self, "queue_mgr") else []
+        active_qid = self.queue_mgr.active_item_id if hasattr(self, "queue_mgr") else None
+        lib_scanning = self.library_mgr.scanning if hasattr(self, "library_mgr") else False
+
+        # Unread notifications count
+        notif_count = 0
+        try:
+            conn = db.get_connection()
+            cur = conn.execute("SELECT COUNT(*) FROM notifications WHERE read = 0;")
+            notif_count = cur.fetchone()[0]
+            conn.close()
+        except Exception:
+            pass
+
+        return {"ok": True, "job": job, "helper": helper, "audio": audio, "helper_log": self.helper_log[-40:],
+                "download_running": bool((job and job["status"] == "running") or (hasattr(self, "queue_mgr") and self.queue_mgr.active_proc)),
+                "cooldowns": cooldowns, "queue": queue_items, "active_queue_id": active_qid,
+                "library_scanning": lib_scanning, "notifications_count": notif_count}
+
+    # -------------------------------------------------------------------------------- WitAnime start
+    @_guard
+    def wit_start(self, o):
+        problem = self._setup_problem(SCRIPT_WIT)
+        if problem:
+            return {"ok": False, "error": problem}
+        if self._download_running():
+            return {"ok": False, "error": "A download is already running. Wait for it to finish or stop it first.",
+                    "code": "busy"}
+        m = URL_RE.search((o.get("url") or "").strip())
+        if not m:
+            return {"ok": False, "field": "url",
+                    "error": "That does not look like a WitAnime episode link. It should look like https://witanime.site/watch/anime-name/1"}
+        url, slug = m.group(0), m.group(1)
+        start = end = None
+        if o.get("mode") == "range":
+            try:
+                start = int(o["start"]) if str(o.get("start", "")).strip() else None
+                end = int(o["end"]) if str(o.get("end", "")).strip() else None
+            except ValueError:
+                return {"ok": False, "field": "range", "error": "Episode numbers must be whole numbers, for example 1 and 12."}
+            if (start is not None and start < 1) or (end is not None and end < 1):
+                return {"ok": False, "field": "range", "error": "Episode numbers start at 1."}
+            if start and end and end < start:
+                return {"ok": False, "field": "range", "error": "'To' must not be smaller than 'From'."}
+        servers = [s for s in o.get("priority", DEFAULT_PRIORITY) if (o.get("servers") or {}).get(s)]
+        if not servers:
+            return {"ok": False, "field": "servers", "error": "Turn on at least one download server (Advanced settings)."}
+        try:
+            parallel = max(1, min(8, int(o.get("parallel", 3))))
+        except ValueError:
+            parallel = 3
+        v = validate_folder(o.get("dir"))
+        if not v["ok"]:
+            return {"ok": False, "field": "dir", "error": v["message"]}
+        out_dir = Path(o["dir"]).expanduser() / slug
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            return {"ok": False, "field": "dir", "error": f"Cannot use this folder: {e}"}
+        from witanime_gui import build_command
+        cmd = build_command(console_python(), url, start, end, o.get("quality", "FHD"), ",".join(servers), out_dir,
+                            bool(o.get("allow_lower")), bool(o.get("links_only")), bool(o.get("detailed")),
+                            o.get("browser", "auto"), bool(o.get("unzip", True)), bool(o.get("keep_zip")),
+                            bool(o.get("show_browser")), parallel)
+        cmd[2] = str(SCRIPT_WIT)
+        self.settings.update({k: o[k] for k in ("url", "quality", "allow_lower", "parallel", "unzip", "keep_zip", "links_only",
+                                                "detailed", "show_browser", "browser", "dir") if k in o})
+        rng = ("from the linked episode onward" if start is None and end is None else
+               f"episodes {start or 'link'}-{end or 'last'}")
+        shown = " ".join(str(o.get("title") or "").split())[:200] or pretty_title(slug)     # real title from the search
+        tr = JobTracker("wit", shown, o.get("quality", "FHD"), out_dir, links_only=bool(o.get("links_only")),
+                        subtitle=f"WitAnime - {rng}")
+        return self._launch_job(tr, cmd)
+
+    # ------------------------------------------------------------------------- WitAnime search
+    @_guard
+    def wit_search(self, query):
+        """Search WitAnime by title/keyword. Returns result cards (poster, title, type, year, rating).
+
+        Improvement 2: New searches supersede old ones (via token in the UI).
+        Improvement 4: Reports cooldown status.
+        """
+        q = wit_search.clean_query(query)
+        if not q:
+            return {"ok": False, "field": "query", "error": "Type an anime name or keyword to search."}
+        self.settings.update({"wit_query": q})
+        try:
+            r = wit_search.search(q)
+        except wit_search.SiteError as e:
+            return {"ok": False, "error": str(e), "code": e.code}
+        # Improvement 1: include status info for the UI
+        result = {"ok": True, **r}
+        if r.get("_stale"):
+            result["_stale"] = True
+        return result
+
+    @_guard
+    def wit_open(self, kind, slug):
+        """Open the chosen result's page (/anime/SLUG) and return its details and episode numbers.
+        `watch_url` is the first episode link - the same kind of link the downloader always used."""
+        try:
+            a = wit_search.load_anime(kind, slug)
+        except wit_search.SiteError as e:
+            return {"ok": False, "error": str(e), "code": e.code}
+        return {"ok": True, "anime": a}
+
+    @_guard
+    def wit_image(self, url):
+        """A poster as a data: URI. The site may refuse images requested without its Referer, which a
+        window opened from a local file cannot send - so the program fetches them itself."""
+        cache = self.__dict__.setdefault("_img_cache", {})
+        if url in cache:
+            return {"ok": True, "data": cache[url]}
+        try:
+            data = wit_search.fetch_image(url)
+        except wit_search.SiteError as e:
+            return {"ok": False, "error": str(e)}
+        if len(cache) > 200:
+            cache.clear()
+        cache[url] = data
+        return {"ok": True, "data": data}
+
+    # ---------------------------------------------------------------------------------- job control
+    def _download_running(self):
+        return bool(self.job and self.job.status == "running" and self.job_proc)
+
+    def _launch_job(self, tracker, cmd):
+        self._stop_helper(only_kind="langs")
+        if self.helper["running"]:
+            return {"ok": False, "error": "Please wait a moment - the app is still reading the list of episodes.", "code": "busy"}
+
+        def on_exit(code, killed):
+            tracker.finish(code, stopped=killed)
+            self.job_proc = None
+
+        try:
+            self.job = tracker
+            self.job_proc = EngineProc(cmd, tracker.feed_line, tracker.feed_progress, on_exit)
+        except Exception as e:
+            self.job = None
+            return {"ok": False, "error": f"Cannot start the download engine: {e}"}
+        return {"ok": True}
+
+    @_guard
+    def stop(self):
+        if self.job_proc:
+            if self.job:
+                self.job.stopping = True
+            self.job_proc.kill()
+            return {"ok": True}
+        return {"ok": False, "error": "Nothing is running."}
+
+    @_guard
+    def toggle_browser(self):
+        p = self.job_proc or self.helper_proc
+        if p and p.send("toggle\n"):
+            return {"ok": True}
+        return {"ok": False, "error": "The browser window is not running right now."}
+
+    @_guard
+    def clear_job(self):
+        if self._download_running():
+            return {"ok": False, "error": "A download is running."}
+        self.job = None
+        return {"ok": True}
+
+    def _on_download_complete(self, item):
+        st = self.settings.snapshot()
+        # 1. Subtitles auto-download
+        if st.get("sub_auto") and item.get("dest_dir"):
+            try:
+                dest = Path(item["dest_dir"])
+                sm = SubtitleManager(
+                    api_key=security.unprotect(st.get("sub_api_key_enc", "")),
+                    provider=st.get("sub_provider", "opensubtitles")
+                )
+                for f in dest.glob("*.*"):
+                    if f.suffix.lower() in (".mkv", ".mp4"):
+                        sm.download_subtitle_for_video(
+                            str(f), item["title"],
+                            languages=st.get("sub_langs", ["en", "ar"])
+                        )
+            except Exception as e:
+                pass
+
+        # 2. Media server auto-refresh
+        if st.get("ms_auto_refresh") and st.get("ms_url"):
+            try:
+                ms = MediaServerClient(
+                    server_type=st.get("ms_type", "plex"),
+                    server_url=st.get("ms_url", ""),
+                    encrypted_token=st.get("ms_token_enc", "")
+                )
+                ms.refresh_library(st.get("ms_library_id"))
+            except Exception as e:
+                pass
+
+    def shutdown(self):
+        self._save_session()
+        if hasattr(self, "queue_mgr") and self.queue_mgr:
+            self.queue_mgr.stop_scheduler()
+        if hasattr(self, "watchlist_mgr") and self.watchlist_mgr:
+            self.watchlist_mgr.stop_auto_checker()
+        for p in (self.helper_proc, self.job_proc):
+            if p:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _save_session(self):
+        """Improvement 9: Persist user selections to survive restart (without auto-starting downloads)."""
+        try:
+            session = {
+                "_version": SESSION_VERSION,
+                "source": self.settings.data.get("source", "wit"),
+                "wit_query": self.settings.data.get("wit_query", ""),
+                "idx_query": self.settings.data.get("idx_query", ""),
+                "idx_category": self.settings.data.get("idx_category", "auto"),
+            }
+            tmp = SESSION_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(session, indent=1, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(SESSION_FILE)
+        except Exception:
+            pass
+
+    @_guard
+    def get_session(self):
+        """Improvement 9: Return saved session for the UI to restore selections (no auto-start)."""
+        try:
+            data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("_version") != SESSION_VERSION:
+                return {"ok": True, "session": None}
+            return {"ok": True, "session": data}
+        except Exception:
+            return {"ok": True, "session": None}
+
+    # ------------------------------------------------------------------------------------- helpers
+    def _start_helper(self, kind, args, browser="auto", show_browser=False):
+        problem = self._setup_problem(SCRIPT_IDX)
+        if problem:
+            return {"ok": False, "error": problem}
+        if self._download_running():
+            return {"ok": False, "error": "A download is running. Wait for it to finish first.", "code": "busy"}
+        if self.helper["running"]:
+            self._stop_helper()
+        cmd = [console_python(), "-u", str(SCRIPT_IDX)] + args + ["--browser", browser]
+        if show_browser:
+            cmd.append("--show-browser")
+        with self._lock:
+            hid = self.helper["id"] + 1
+            self.helper = {"id": hid, "kind": kind, "running": True, "message": "Starting...", "robot_check": False,
+                           "done": False, "result": None}
+            self.helper_log = []
+
+        def on_line(line):
+            self.helper_log.append(line)
+            low = line.lower()
+            with self._lock:
+                if self.helper["id"] != hid:
+                    return
+                if "robot check" in low or "opened for you" in low:
+                    self.helper["robot_check"] = True
+                else:
+                    self.helper["robot_check"] = False
+                    if not low.lstrip().startswith(("error", "could not")) or True:
+                        self.helper["message"] = line.strip()
+
+        def on_progress(text):
+            with self._lock:
+                if self.helper["id"] == hid:
+                    self.helper["message"] = text.strip()
+
+        def on_exit(code, killed):
+            with self._lock:
+                if self.helper["id"] != hid:
+                    return
+                self.helper_proc = None
+            res = self._helper_result(kind, code, killed, hid)
+            with self._lock:
+                if self.helper["id"] == hid:
+                    self.helper.update(running=False, done=True, result=res, robot_check=False)
+
+        try:
+            self.helper_proc = EngineProc(cmd, on_line, on_progress, on_exit)
+        except Exception as e:
+            self.helper.update(running=False, done=True, result={"kind": kind, "error": str(e)})
+            return {"ok": False, "error": f"Cannot start the search engine: {e}"}
+        return {"ok": True, "id": hid}
+
+    def _stop_helper(self, only_kind=None):
+        h = self.helper
+        if h["running"] and self.helper_proc and (only_kind is None or h["kind"] == only_kind):
+            self.helper_proc.kill()
+            for _ in range(40):                      # give the exit handler a moment
+                if not self.helper["running"]:
+                    break
+                time.sleep(0.05)
+
+    def _last_problem(self):
+        tail = [l.strip() for l in self.helper_log if l.strip() and not l.strip().startswith(("=", "-"))]
+        for l in reversed(tail):
+            if l.lower().startswith(("error", "could not", "no internet", "that ", "give the link", "unexpected")):
+                return l
+        return tail[-1] if tail else ""
+
+    def _helper_result(self, kind, code, killed, hid):
+        f = self._tmp / f"{kind}_{hid}.json"
+        if killed:
+            return {"kind": kind, "cancelled": True}
+        if kind == "find":
+            try:
+                hits = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                hits = []
+            return {"kind": "find", "candidates": [
+                {"name": h["name"], "url": h["url"], "category": h["category"],
+                 "category_label": CATEGORY_LABELS.get(h["category"], h["category"]), "score": h.get("score", 0)}
+                for h in hits], "problem": self._last_problem() if not hits else ""}
+        if kind == "match":
+            try:
+                res = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                res = {"hits": [], "searched": [], "skipped": []}
+            return {"kind": "match", "candidates": [self._match_card(h) for h in res.get("hits", [])],
+                    "searched": res.get("searched", []), "skipped": res.get("skipped", []),
+                    "skipped_labels": [CATEGORY_LABELS.get(c, c) for c in res.get("skipped", [])],
+                    "problem": self._last_problem() if not res.get("hits") else ""}
+        if kind == "list":
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                data = None
+            if not data or not data.get("seasons"):
+                return {"kind": "list", "error": self._last_problem() or "No episodes could be read from there."}
+            with self._lock:
+                self.idx.update(data=data, scope=None, versions=[], order=[], audio={}, tried=set(), failed=set(),
+                                checking=False)
+            return {"kind": "list", **self._show_summary(data)}
+        if kind == "langs":
+            self._langs_done(f, hid)
+            return {"kind": "langs"}
+        return {"kind": kind}
+
+    # ----------------------------------------------------------------------------------- 111477
+    @staticmethod
+    def _season_label(s):
+        n = s["number"]
+        return "Specials" if n == 0 else f"Season {n}" if n is not None else s["name"]
+
+    def _show_summary(self, data):
+        seasons = []
+        for s in data["seasons"]:
+            seasons.append({"number": s["number"], "label": self._season_label(s), "files": len(s["variants"])})
+        return {"show": data["show"], "url": data.get("url"), "category": data.get("category"),
+                "category_label": CATEGORY_LABELS.get(data.get("category"), ""),
+                "movie_mode": bool(data.get("movie_mode")), "seasons": seasons}
+
+    @_guard
+    def idx_find(self, query, category="auto", browser="auto", show_browser=False):
+        q = (query or "").strip()
+        if not q:
+            return {"ok": False, "error": "Type a show name or paste a link first."}
+        self.settings.update({"idx_query": q, "idx_category": category, "browser": browser})
+        if q.lower().startswith("http"):
+            return self.idx_load(q, browser, show_browser)
+        out = self._tmp / f"find_{self.helper['id'] + 1}.json"
+        return self._start_helper("find", ["--find", q, "--category", category or "auto", "--json-out", str(out)],
+                                  browser, show_browser)
+
+    @_guard
+    def idx_load(self, url, browser="auto", show_browser=False):
+        out = self._tmp / f"list_{self.helper['id'] + 1}.json"
+        return self._start_helper("list", ["--list", url, "--json-out", str(out)], browser, show_browser)
+
+    @_guard
+    def idx_cancel(self):
+        self._stop_helper()
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ TMDB -> 111477 (new workflow)
+    @staticmethod
+    def _match_card(h):
+        size = h.get("size") or 0
+        return {"name": h["name"], "url": h["url"], "category": h["category"],
+                "category_label": CATEGORY_LABELS.get(h["category"], h["category"]), "score": h.get("score", 0),
+                "how": h.get("how", ""), "year": h.get("year") or 0, "kind": h.get("kind", "Folder"),
+                "ext": h.get("ext", ""), "size_label": ic.fmt_size(size) if size else "", "files": h.get("files")}
+
+    @_guard
+    def tmdb_search(self, query):
+        """Search TMDB (movies + TV shows) -> result cards: poster, title, original title, year, type, description."""
+        q = tmdb_client.clean_query(query)
+        if len(q) < 2:
+            return {"ok": False, "field": "query", "error": "Type at least two letters of a title."}
+        self.settings.update({"idx_query": q})
+        try:
+            r = tmdb_client.search(q)
+        except tmdb_client.TmdbError as e:
+            return {"ok": False, "error": str(e), "code": e.code}
+        return {"ok": True, "query": q, **r}
+
+    @_guard
+    def tmdb_image(self, url):
+        cache = self.__dict__.setdefault("_tmdb_img_cache", {})
+        if url in cache:
+            return {"ok": True, "data": cache[url]}
+        try:
+            data = tmdb_client.fetch_poster(url)
+        except tmdb_client.TmdbError as e:
+            return {"ok": False, "error": str(e)}
+        if len(cache) > 200:
+            cache.clear()
+        cache[url] = data
+        return {"ok": True, "data": data}
+
+    @_guard
+    def tmdb_pick(self, media_type, tmdb_id, category="auto", deep=False, browser="auto", show_browser=False):
+        """The user chose a TMDB card: read its details (titles, year, type) and look for the matching folders on
+        111477 in the background. The candidates come back through poll() as helper.result (kind "match")."""
+        try:
+            ref = tmdb_client.reference(media_type, tmdb_id)
+        except tmdb_client.TmdbError as e:
+            return {"ok": False, "error": str(e), "code": e.code}
+        self.settings.update({"idx_category": category, "browser": browser})
+        out = self._tmp / f"match_{self.helper['id'] + 1}.json"
+        refp = self._tmp / f"ref_{self.helper['id'] + 1}.json"
+        ic.dump_json(refp, ref)
+        args = ["--tmdb-match", str(refp), "--category", category or "auto", "--json-out", str(out)]
+        if deep:
+            args.append("--deep")
+        r = self._start_helper("match", args, browser, show_browser)
+        if not r.get("ok"):
+            return r
+        return {"ok": True, "ref": ref, "id": r.get("id")}
+
+    def _scope_variants(self, scope):
+        data = self.idx["data"]
+        variants = []
+        for s in data["seasons"]:
+            if scope == "all" or s["number"] == scope:
+                variants += [ic.Variant.from_dict(v) for v in s["variants"]]
+        return variants
+
+    @staticmethod
+    def _key_str(k):
+        return f"{'' if k[0] is None else k[0]}:{k[1]}"
+
+    @staticmethod
+    def _key_tuple(s):
+        a, b = s.split(":")
+        return (int(a) if a != "" else None, int(b))
+
+    @_guard
+    def idx_versions(self, scope="all", browser="auto", show_browser=False):
+        """List the release versions of one season (or all seasons)."""
+        data = self.idx["data"]
+        if not data:
+            return {"ok": False, "error": "Find a show first."}
+        sc = "all" if scope in ("all", None) else int(scope)
+        versions = ic.build_versions(self._scope_variants(sc))
+        order = sorted({k for v in versions for k in v.episodes}, key=lambda k: (k[0] or 0, k[1] or 0))
+        seasons = sorted({k[0] for k in order}, key=lambda x: x or 0)
+        absolute = len(seasons) > 1
+        num_season = seasons[0] if len(seasons) == 1 else (None if sc == "all" else sc)
+        with self._lock:
+            self.idx.update(scope=sc, versions=versions, order=order, absolute=absolute, num_season=num_season)
+        out = []
+        for v in versions:
+            a = v.sample().attrs
+            nums = v.ep_numbers(None if absolute else (num_season if num_season is not None else None))
+            nse = len({k[0] for k in v.episodes})
+            out.append({
+                "id": self._vkey(v), "resolution": a.resolution or 0, "source": a.source, "codec": a.codec,
+                "container": (a.container or "").upper(), "group": a.group, "audio_tag": a.audio, "hdr": a.hdr,
+                "episodes": len(v.episodes), "complete": len(v.episodes) == len(order),
+                "coverage": (compress(nums) if not absolute else f"{len(v.episodes)} episodes in {nse} seasons"),
+                "avg_size": v.avg_size(), "avg_text": fmt_size(v.avg_size()),
+                "total_size": v.total_size(), "total_text": fmt_size(v.total_size()),
+            })
+        res = {"ok": True, "scope": sc, "absolute": absolute, "movie_mode": bool(data.get("movie_mode")),
+               "total_episodes": len(order), "versions": out,
+               "hint": ("Numbers count all seasons in a row (30, 31 or 40-45). You can also write S1E2, S3E10, S1E2-S1E5, "
+                        "or S2 for a whole season." if absolute else "Examples: 1-12 or 1,3,5-8")}
+        # Improvement 7: only auto-check audio if the setting is enabled
+        if self.settings.data.get("auto_audio_check", False):
+            self._start_audio_check(browser, show_browser)
+        return res
+
+    @_guard
+    def idx_check_audio(self, browser="auto", show_browser=False):
+        """Manually trigger audio language detection (Improvement 7)."""
+        if not self.idx["versions"]:
+            return {"ok": False, "error": "Find a show and pick a season first."}
+        self._start_audio_check(browser, show_browser)
+        return {"ok": True}
+
+    @staticmethod
+    def _vkey(ver):
+        return "|".join(str(x) for x in ver.key)
+
+    def _find_version(self, vid):
+        return next((v for v in self.idx["versions"] if self._vkey(v) == vid), None)
+
+    @_guard
+    def idx_episodes(self, version_id):
+        """Every episode that exists in this season/scope, marking the ones this version does not have."""
+        ver = self._find_version(version_id)
+        if ver is None:
+            return {"ok": False, "error": "Choose a version first."}
+        absolute = self.idx["absolute"]
+        eps = []
+        for i, k in enumerate(self.idx["order"], 1):
+            have = ver.episodes.get(k)
+            eps.append({"key": self._key_str(k), "season": k[0], "episode": k[1], "position": i,
+                        "available": have is not None, "size": have.size if have else 0,
+                        "title": have.title if have else "", "multi": bool(have and have.episode_end and have.episode_end != k[1])})
+        return {"ok": True, "absolute": absolute, "episodes": eps}
+
+    @_guard
+    def idx_parse_spec(self, text):
+        """The 'custom range' box: 1-12, 1,3,5-8, S1E2-S1E5, S2 ... (same rules as before)."""
+        if not self.idx["order"]:
+            return {"ok": False, "error": "Choose a season first."}
+        try:
+            keys, missing = ic.parse_selection(text, self.idx["order"], self.idx["absolute"], self.idx["num_season"])
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        return {"ok": True, "all": keys is None, "keys": sorted(self._key_str(k) for k in (keys or [])),
+                "missing": missing}
+
+    def _describe(self, vs):
+        per = {}
+        for v in vs:
+            per.setdefault(v.season, []).extend(range(v.episode, (v.episode_end or v.episode) + 1))
+        parts = []
+        for sn in sorted(per, key=lambda x: x or 0):
+            parts.append((f"S{sn}: " if len(per) > 1 or self.idx["absolute"] else "") + compress(sorted(set(per[sn]))))
+        return "   ".join(parts)
+
+    @_guard
+    def idx_summary(self, version_id, keys):
+        ver = self._find_version(version_id)
+        if ver is None:
+            return {"ok": False, "error": "Choose a version first."}
+        kt = {self._key_tuple(k) for k in (keys or [])}
+        vs = ic.pick_selection(ver, kt)
+        have = {(v.season, n) for v in vs for n in range(v.episode, (v.episode_end or v.episode) + 1)}
+        missing = [self._key_str(k) for k in sorted(kt - have, key=lambda k: (k[0] or 0, k[1] or 0))]
+        return {"ok": True, "files": len(vs), "episodes": len(have), "size": sum(v.size for v in vs),
+                "size_text": fmt_size(sum(v.size for v in vs)), "describe": self._describe(vs), "missing": missing,
+                "sized": all(v.size for v in vs) if vs else True}
+
+    # -- audio language ------------------------------------------------------------------------------
+    def _audio_view(self):
+        out = {}
+        a = self.idx
+        for v in a["versions"]:
+            k = self._vkey(v)
+            if k in a["failed"]:
+                out[k] = {"state": "failed", "text": "Could not read", "langs": []}
+            elif k in a["audio"]:
+                txt = a["audio"][k]
+                langs = [x.strip() for x in re.split(r"[,/;+]", txt) if x.strip()] if txt else []
+                out[k] = ({"state": "known", "text": ", ".join(langs), "langs": langs} if txt
+                          else {"state": "unknown", "text": "Unknown", "langs": []})
+            elif k in a["tried"] and a["checking"]:
+                out[k] = {"state": "checking", "text": "Checking...", "langs": []}
+            else:
+                out[k] = {"state": "pending", "text": "Not checked yet", "langs": []}
+        return out
+
+    def _start_audio_check(self, browser, show_browser):
+        a = self.idx
+        if self.helper["running"] or self._download_running() or not a["versions"]:
+            return
+        todo = [v for v in a["versions"] if self._vkey(v) not in a["tried"] and v.episodes]
+        if not todo:
+            return
+        items = [{"key": self._vkey(v), "url": v.sample().url, "size": v.sample().size} for v in todo]
+        hid = self.helper["id"] + 1
+        infile, outfile = self._tmp / f"langs_in_{hid}.json", self._tmp / f"langs_{hid}.json"
+        ic.dump_json(infile, items)
+        with self._lock:
+            a["tried"].update(i["key"] for i in items)
+            a["checking"] = True
+            a["_langs_keys"] = [i["key"] for i in items]
+        r = self._start_helper("langs", ["--langs", str(infile), "--json-out", str(outfile)], browser, show_browser)
+        if not r["ok"]:
+            with self._lock:
+                a["checking"] = False
+                a["failed"].update(i["key"] for i in items)
+                a["tried"].difference_update(i["key"] for i in items)
+
+    def _langs_done(self, outfile, hid):
+        a = self.idx
+        keys = a.get("_langs_keys", [])
+        try:
+            res = ic.load_json(outfile)
+        except Exception:
+            res = {}
+        blocked = "_blocked" in res
+        with self._lock:
+            a["checking"] = False
+            for k in keys:
+                r = res.get(k)
+                if not r or r.get("status") == "failed":
+                    a["failed"].add(k)
+                    a["audio"].pop(k, None)
+                    if blocked or not r:
+                        a["tried"].discard(k)
+                else:
+                    a["failed"].discard(k)
+                    a["audio"][k] = r.get("langs", "")
+
+    # -- start the 111477 download ---------------------------------------------------------------------
+    @_guard
+    def idx_start(self, o):
+        problem = self._setup_problem(SCRIPT_IDX)
+        if problem:
+            return {"ok": False, "error": problem}
+        if self._download_running():
+            return {"ok": False, "error": "A download is already running. Wait for it to finish or stop it first.",
+                    "code": "busy"}
+        data = self.idx["data"]
+        ver = self._find_version(o.get("version_id", ""))
+        if not data or ver is None:
+            return {"ok": False, "error": "Pick a show, a season and a version first."}
+        kt = {self._key_tuple(k) for k in (o.get("keys") or [])}
+        vs = ic.pick_selection(ver, kt)
+        if not vs:
+            return {"ok": False, "error": "No episodes are selected."}
+        v = validate_folder(o.get("dir"))
+        if not v["ok"]:
+            return {"ok": False, "field": "dir", "error": v["message"]}
+        base = Path(o["dir"]).expanduser()
+        items, seen = [], set()
+        for x in vs:
+            if x.url in seen:
+                continue
+            seen.add(x.url)
+            items.append({"season": x.season, "episode": x.episode, "episode_end": x.episode_end, "name": x.name,
+                          "url": x.url, "size": x.size, "title": x.title, "attrs": ic.asdict(x.attrs)})
+        links_only = bool(o.get("links_only"))
+        if not links_only and not o.get("accept_low_space"):
+            try:
+                base.mkdir(parents=True, exist_ok=True)
+                free = shutil.disk_usage(base).free
+                need = sum(i.get("size", 0) for i in items)
+                if need and free < need:
+                    fit = acc = 0
+                    for i in items:
+                        acc += i.get("size", 0)
+                        if acc > free - 300 * 1024 ** 2:
+                            break
+                        fit += 1
+                    return {"ok": False, "code": "low_space", "need": fmt_size(need), "free": fmt_size(free),
+                            "fit": fit, "total": len(items),
+                            "error": f"You selected about {fmt_size(need)} but this disk only has {fmt_size(free)} free."}
+            except OSError:
+                pass
+        plan = {"show": data["show"], "out": str(base), "items": items,
+                "template": NAMING.get(o.get("naming"), o.get("naming") or NAMING["clean"]),
+                "layout": o.get("layout", "flat")}
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            ic.dump_json(PLAN_FILE, plan)
+        except Exception as e:
+            return {"ok": False, "field": "dir", "error": f"Cannot use this folder: {e}"}
+        self.settings.update({"dir_idx": str(base), "idx_naming": plan["template"], "idx_layout": plan["layout"],
+                              "idx_links_only": links_only, "idx_detailed": bool(o.get("detailed")),
+                              "browser": o.get("browser", "auto"), "show_browser": bool(o.get("show_browser"))})
+        cmd = [console_python(), "-u", str(SCRIPT_IDX), "--download", str(PLAN_FILE), "--out", str(base),
+               "--browser", o.get("browser", "auto")]
+        if links_only:
+            cmd.append("--links-only")
+        if o.get("detailed"):
+            cmd.append("--detailed-log")
+        if o.get("show_browser"):
+            cmd.append("--show-browser")
+        eps = []
+        for it in items:
+            tag = ep_tag(it)
+            eps.append({"id": tag, "label": tag if not data.get("movie_mode") else "Movie", "size": it.get("size"),
+                        "title": it.get("title", "")})
+        dest = base.joinpath(ic.safe_filename(plan["show"]))
+        a = ver.sample().attrs
+        qlabel = " ".join(x for x in (f"{a.resolution}p" if a.resolution else "", a.source, a.codec) if x)
+        tr = JobTracker("idx", plan["show"], qlabel, dest, eps, links_only,
+                        subtitle="111477 - " + ("1 file" if len(items) == 1 else f"{len(items)} files"))
+        return self._launch_job(tr, cmd)
+
+
+    # -------------------------------------------------------------------------
+    # SMART PROFILES
+    # -------------------------------------------------------------------------
+    @_guard
+    def get_profiles(self):
+        st = self.settings.snapshot()
+        return {
+            "ok": True,
+            "profiles": [
+                {"id": "balanced", "label": "Balanced", "desc": "1080p target resolution, efficient x265 codec, balanced file size."},
+                {"id": "best", "label": "Best Quality", "desc": "Highest available resolution, Remux/BluRay source, top source quality."},
+                {"id": "smallest", "label": "Smallest Size", "desc": "Smallest download size meeting your minimum resolution requirement."}
+            ],
+            "current_profile": st.get("profile", "balanced"),
+            "preferences": {
+                "target_res": st.get("pref_target_res", 1080),
+                "min_res": st.get("pref_min_res", 720),
+                "codec": st.get("pref_codec", "x265"),
+                "container": st.get("pref_container", "mkv"),
+                "audio": st.get("pref_audio", ""),
+                "consistent": st.get("pref_consistent", True)
+            }
+        }
+
+    @_guard
+    def idx_eval_profile(self, profile_name=None):
+        """Evaluate currently loaded 111477 versions against profile & preferences."""
+        if not self.idx["versions"]:
+            return {"ok": False, "error": "No versions loaded"}
+        st = self.settings.snapshot()
+        prof_name = profile_name or st.get("profile", "balanced")
+        prefs = UserPreferences(
+            profile=prof_name,
+            target_res=int(st.get("pref_target_res", 1080)),
+            min_res=int(st.get("pref_min_res", 720)),
+            preferred_codec=st.get("pref_codec", ""),
+            preferred_container=st.get("pref_container", ""),
+            preferred_audio=st.get("pref_audio", ""),
+            consistent=bool(st.get("pref_consistent", True))
+        )
+        audio_map = self._audio_view()
+        v_list = []
+        for v in self.idx["versions"]:
+            a = v.sample().attrs
+            v_list.append({
+                "id": self._vkey(v),
+                "resolution": a.resolution or 0,
+                "source": a.source,
+                "codec": a.codec,
+                "container": (a.container or "").upper(),
+                "group": a.group,
+                "avg_size": v.avg_size(),
+                "avg_text": fmt_size(v.avg_size()),
+                "complete": len(v.episodes) == len(self.idx["order"])
+            })
+        eval_res = select_best_version(v_list, prefs, audio_map)
+        if not eval_res:
+            return {"ok": False, "error": "Could not evaluate versions"}
+        return {
+            "ok": True,
+            "profile": prof_name,
+            "chosen_id": eval_res.chosen_id,
+            "chosen_label": eval_res.chosen_label,
+            "reason": eval_res.reason,
+            "matches_all": eval_res.matches_all,
+            "alternatives": eval_res.alternatives,
+            "details": eval_res.details
+        }
+
+    # -------------------------------------------------------------------------
+    # PERSISTENT QUEUE
+    # -------------------------------------------------------------------------
+    @_guard
+    def queue_list(self):
+        return {"ok": True, "items": self.queue_mgr.get_all()}
+
+    @_guard
+    def queue_add_wit(self, o):
+        """Add a WitAnime download job to persistent queue."""
+        m = URL_RE.search((o.get("url") or "").strip())
+        if not m:
+            return {"ok": False, "field": "url", "error": "Invalid WitAnime episode link."}
+        url, slug = m.group(0), m.group(1)
+        v = validate_folder(o.get("dir"))
+        if not v["ok"]:
+            return {"ok": False, "field": "dir", "error": v["message"]}
+        out_dir = str(Path(o["dir"]).expanduser() / slug)
+        shown = " ".join(str(o.get("title") or "").split())[:200] or pretty_title(slug)
+        item_id = self.queue_mgr.add({
+            "source": "wit",
+            "media_type": "anime",
+            "title": shown,
+            "subtitle": f"WitAnime - {o.get('mode', 'onward')}",
+            "poster_url": o.get("poster_url", ""),
+            "quality_label": o.get("quality", "FHD"),
+            "dest_dir": out_dir,
+            "priority": int(o.get("priority", 0)),
+            "payload": dict(o)
+        })
+        return {"ok": True, "id": item_id}
+
+    @_guard
+    def queue_add_idx(self, o):
+        """Add a 111477 download job to persistent queue."""
+        data = self.idx["data"]
+        ver = self._find_version(o.get("version_id", ""))
+        if not data or ver is None:
+            return {"ok": False, "error": "Pick a show, season and version first."}
+        kt = {self._key_tuple(k) for k in (o.get("keys") or [])}
+        vs = ic.pick_selection(ver, kt)
+        if not vs:
+            return {"ok": False, "error": "No episodes selected."}
+        v = validate_folder(o.get("dir"))
+        if not v["ok"]:
+            return {"ok": False, "field": "dir", "error": v["message"]}
+        base = Path(o["dir"]).expanduser()
+        items, seen = [], set()
+        for x in vs:
+            if x.url in seen:
+                continue
+            seen.add(x.url)
+            items.append({"season": x.season, "episode": x.episode, "episode_end": x.episode_end, "name": x.name,
+                          "url": x.url, "size": x.size, "title": x.title, "attrs": ic.asdict(x.attrs)})
+        plan = {"show": data["show"], "out": str(base), "items": items,
+                "template": NAMING.get(o.get("naming"), o.get("naming") or NAMING["clean"]),
+                "layout": o.get("layout", "flat")}
+        a = ver.sample().attrs
+        qlabel = " ".join(x for x in (f"{a.resolution}p" if a.resolution else "", a.source, a.codec) if x)
+        dest = str(base.joinpath(ic.safe_filename(plan["show"])))
+        item_id = self.queue_mgr.add({
+            "source": "idx",
+            "media_type": "movie" if data.get("movie_mode") else "tv",
+            "title": data["show"],
+            "subtitle": f"111477 - {len(items)} files",
+            "poster_url": o.get("poster_url", ""),
+            "quality_label": qlabel,
+            "dest_dir": dest,
+            "priority": int(o.get("priority", 0)),
+            "payload": {"plan": plan, **o}
+        })
+        return {"ok": True, "id": item_id}
+
+    @_guard
+    def queue_pause(self, item_id):
+        return {"ok": self.queue_mgr.pause(int(item_id))}
+
+    @_guard
+    def queue_resume(self, item_id):
+        return {"ok": self.queue_mgr.resume(int(item_id))}
+
+    @_guard
+    def queue_cancel(self, item_id):
+        return {"ok": self.queue_mgr.cancel(int(item_id))}
+
+    @_guard
+    def queue_remove(self, item_id):
+        return {"ok": self.queue_mgr.remove(int(item_id))}
+
+    @_guard
+    def queue_retry(self, item_id):
+        return {"ok": self.queue_mgr.retry(int(item_id))}
+
+    @_guard
+    def queue_retry_all(self):
+        count = self.queue_mgr.retry_all_failed()
+        return {"ok": True, "retried": count}
+
+    @_guard
+    def queue_move(self, item_id, direction):
+        return {"ok": self.queue_mgr.move(int(item_id), direction)}
+
+    @_guard
+    def queue_clear(self):
+        count = self.queue_mgr.clear_completed()
+        return {"ok": True, "cleared": count}
+
+    @_guard
+    def queue_set_priority(self, item_id, priority):
+        return {"ok": self.queue_mgr.set_priority(int(item_id), int(priority))}
+
+    # -------------------------------------------------------------------------
+    # WATCHLIST
+    # -------------------------------------------------------------------------
+    @_guard
+    def watchlist_list(self):
+        return {"ok": True, "items": self.watchlist_mgr.get_all()}
+
+    @_guard
+    def watchlist_add(self, item):
+        sid = self.watchlist_mgr.add_show(item)
+        return {"ok": True, "id": sid}
+
+    @_guard
+    def watchlist_remove(self, show_id):
+        return {"ok": self.watchlist_mgr.remove_show(int(show_id))}
+
+    @_guard
+    def watchlist_check(self, show_id):
+        return self.watchlist_mgr.check_show(int(show_id))
+
+    @_guard
+    def watchlist_check_all(self):
+        return self.watchlist_mgr.check_all()
+
+    @_guard
+    def watchlist_update(self, show_id, auto_check, auto_queue, quality_pref="", audio_pref=""):
+        return {"ok": self.watchlist_mgr.update_settings(int(show_id), bool(auto_check), bool(auto_queue), quality_pref, audio_pref)}
+
+    @_guard
+    def watchlist_clear_new(self, show_id):
+        return {"ok": self.watchlist_mgr.clear_new_episodes(int(show_id))}
+
+    # -------------------------------------------------------------------------
+    # LIBRARY
+    # -------------------------------------------------------------------------
+    @_guard
+    def library_list(self, category="all", search=""):
+        return {"ok": True, "items": self.library_mgr.get_items(category, search)}
+
+    @_guard
+    def library_episodes(self, item_id):
+        return {"ok": True, "episodes": self.library_mgr.get_item_episodes(int(item_id))}
+
+    @_guard
+    def library_scan(self, folders=None, category="anime"):
+        st = self.settings.snapshot()
+        f_list = folders or st.get("lib_folders", [st.get("dir"), st.get("dir_idx")])
+        return self.library_mgr.scan_directories(f_list, category)
+
+    @_guard
+    def library_status(self):
+        return {"ok": True, "scanning": self.library_mgr.scanning, "progress": self.library_mgr.scan_progress}
+
+    # -------------------------------------------------------------------------
+    # SUBTITLES
+    # -------------------------------------------------------------------------
+    @_guard
+    def subtitles_search(self, show_title, season=1, episode=1, languages=None):
+        st = self.settings.snapshot()
+        sm = SubtitleManager(
+            api_key=security.unprotect(st.get("sub_api_key_enc", "")),
+            provider=st.get("sub_provider", "opensubtitles")
+        )
+        langs = languages or st.get("sub_langs", ["en", "ar"])
+        subs = sm.search_external_subtitles(show_title, int(season), int(episode), langs)
+        return {"ok": True, "subtitles": subs}
+
+    @_guard
+    def subtitles_download(self, video_path, show_title, season=1, episode=1, languages=None):
+        st = self.settings.snapshot()
+        sm = SubtitleManager(
+            api_key=security.unprotect(st.get("sub_api_key_enc", "")),
+            provider=st.get("sub_provider", "opensubtitles")
+        )
+        langs = languages or st.get("sub_langs", ["en", "ar"])
+        res = sm.download_subtitle_for_video(video_path, show_title, int(season), int(episode), langs)
+        return res
+
+    @_guard
+    def subtitles_inspect(self, video_path):
+        streams = inspect_embedded_subtitles(video_path)
+        return {"ok": True, "streams": streams}
+
+    # -------------------------------------------------------------------------
+    # MEDIA SERVER (PLEX / JELLYFIN)
+    # -------------------------------------------------------------------------
+    @_guard
+    def mediaserver_test(self, server_type, server_url, token):
+        ms = MediaServerClient(server_type=server_type, server_url=server_url)
+        ms.set_token(token)
+        return ms.test_connection()
+
+    @_guard
+    def mediaserver_libraries(self, server_type, server_url, token):
+        ms = MediaServerClient(server_type=server_type, server_url=server_url)
+        ms.set_token(token)
+        return ms.get_libraries()
+
+    @_guard
+    def mediaserver_refresh(self, library_id=None):
+        st = self.settings.snapshot()
+        ms = MediaServerClient(
+            server_type=st.get("ms_type", "plex"),
+            server_url=st.get("ms_url", ""),
+            encrypted_token=st.get("ms_token_enc", "")
+        )
+        lib_id = library_id or st.get("ms_library_id")
+        return ms.refresh_library(lib_id)
+
+    @_guard
+    def mediaserver_save(self, server_type, server_url, token, library_id="", auto_refresh=False):
+        enc = security.protect(token) if token else ""
+        patch = {
+            "ms_type": server_type,
+            "ms_url": server_url,
+            "ms_library_id": library_id,
+            "ms_auto_refresh": bool(auto_refresh)
+        }
+        if token:
+            patch["ms_token_enc"] = enc
+        return self.save_settings(patch)
+
+    # -------------------------------------------------------------------------
+    # UNIFIED SEARCH
+    # -------------------------------------------------------------------------
+    @_guard
+    def unified_search(self, query, category="all"):
+        return self.unified_search_service.search(query, category)
+
+    # -------------------------------------------------------------------------
+    # NOTIFICATIONS
+    # -------------------------------------------------------------------------
+    @_guard
+    def notifications_list(self):
+        conn = db.get_connection()
+        try:
+            cur = conn.execute("SELECT * FROM notifications ORDER BY created_at DESC LIMIT 50;")
+            return {"ok": True, "notifications": [dict(r) for r in cur.fetchall()]}
+        finally:
+            conn.close()
+
+    @_guard
+    def notifications_clear(self):
+        with db._write_lock:
+            conn = db.get_connection()
+            try:
+                conn.execute("UPDATE notifications SET read = 1;")
+                conn.commit()
+                return {"ok": True}
+            finally:
+                conn.close()

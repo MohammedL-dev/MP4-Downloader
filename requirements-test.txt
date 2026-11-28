@@ -1,0 +1,7 @@
+# Required by the application itself (already in requirements.txt): requests, playwright
+# Needed by the test program:
+psutil>=5.9        # CPU / memory / leftover-process measurements
+reportlab>=4.0     # TEST_REPORT.pdf
+flask>=3.0         # GUI tests (the app's dev_server.py)
+# Optional but strongly recommended (real video validation): FFmpeg + FFprobe on PATH  (winget install Gyan.FFmpeg)
+# Browser for automation:  python -m playwright install chromium

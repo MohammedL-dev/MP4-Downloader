@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WitAnime Downloader</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<!-- Icons: Lucide (lucide.dev, ISC licence) - embedded offline subset -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-plus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="M12 8v8"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+  <symbol id="i-folder-open" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+  <symbol id="i-clipboard" viewBox="0 0 24 24"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-circle-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-circle-x" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></symbol>
+  <symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+  <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect width="4" height="16" x="6" y="4"/><rect width="4" height="16" x="14" y="4"/></symbol>
+  <symbol id="i-monitor" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></symbol>
+  <symbol id="i-film" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></symbol>
+  <symbol id="i-tv" viewBox="0 0 24 24"><rect width="20" height="15" x="2" y="7" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></symbol>
+  <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></symbol>
+  <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/></symbol>
+  <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></symbol>
+  <symbol id="i-library" viewBox="0 0 24 24"><path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+</svg>
+
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand"><div class="brand-logo"><svg class="i"><use href="#i-download"/></svg></div><span>WitAnime<br><span style="font-weight:500;color:var(--muted);font-size:12px">Media Manager</span></span></div>
+    <nav class="nav" aria-label="Main">
+      <button data-nav="new" title="Discover" aria-label="Discover" aria-current="page"><svg class="i"><use href="#i-search"/></svg><span class="t">Discover</span></button>
+      <button data-nav="queue" title="Queue" aria-label="Queue"><svg class="i"><use href="#i-list"/></svg><span class="t">Queue</span><i class="dot" id="queueDot" hidden></i></button>
+      <button data-nav="watchlist" title="Watchlist" aria-label="Watchlist"><svg class="i"><use href="#i-bookmark"/></svg><span class="t">Watchlist</span><i class="dot" id="wlDot" hidden></i></button>
+      <button data-nav="library" title="Library" aria-label="Library"><svg class="i"><use href="#i-library"/></svg><span class="t">Library</span></button>
+      <button data-nav="downloads" title="Downloads" aria-label="Downloads"><svg class="i"><use href="#i-download"/></svg><span class="t">Downloads</span><i class="dot" id="dlDot" hidden></i></button>
+      <button data-nav="settings" title="Settings" aria-label="Settings"><svg class="i"><use href="#i-settings"/></svg><span class="t">Settings</span></button>
+    </nav>
+    <div class="spacer"></div>
+    <nav class="nav" aria-label="Help">
+      <button id="helpBtn"><svg class="i"><use href="#i-help"/></svg><span class="t">Help &amp; About</span></button>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <!-- ===================== DISCOVER / NEW DOWNLOAD ===================== -->
+    <section class="view active" id="view-new" aria-label="Discover">
+      <div class="scroll" id="newScroll"><div class="page">
+        <header class="page-head"><h1>Discover &amp; Download</h1><p class="muted">Search movies, TV shows, and anime across WitAnime and 111477.</p></header>
+
+        <!-- Unified Search -->
+        <div class="step" style="margin-bottom:28px">
+          <div class="field">
+            <div class="input-wrap">
+              <svg class="i lead"><use href="#i-search"/></svg>
+              <input id="unifQuery" class="input has-lead" type="text" spellcheck="false" autocomplete="off" placeholder="Unified search: Solo Leveling, Breaking Bad, Attack on Titan..." aria-label="Unified Search">
+            </div>
+            <button class="btn primary" id="unifSearchBtn" style="min-width:104px"><svg class="i sm"><use href="#i-search"/></svg>Search</button>
+          </div>
+          <div class="pills-row" id="unifPills">
+            <button class="pill-btn active" data-cat="all">All</button>
+            <button class="pill-btn" data-cat="anime">Anime</button>
+            <button class="pill-btn" data-cat="tv">TV Shows</button>
+            <button class="pill-btn" data-cat="movie">Movies</button>
+          </div>
+          <div id="unifResults"></div>
+        </div>
+
+        <div class="step">
+          <div class="step-head"><span class="step-no">1</span><h2>Choose download source</h2></div>
+          <div class="sources" role="radiogroup" aria-label="Download source">
+            <button class="source" role="radio" data-source="wit" aria-checked="true">
+              <span class="ico"><svg class="i lg"><use href="#i-play"/></svg></span>
+              <span><span class="t">WitAnime</span><span class="d" style="display:block">Search for anime and download Arabic subtitled episodes.</span></span>
+              <svg class="i tick"><use href="#i-circle-check"/></svg>
+            </button>
+            <button class="source" role="radio" data-source="idx" aria-checked="false">
+              <span class="ico"><svg class="i lg"><use href="#i-film"/></svg></span>
+              <span><span class="t">111477</span><span class="d" style="display:block">Search and download TV series, dramas and movies with smart release selection.</span></span>
+              <svg class="i tick"><use href="#i-circle-check"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- ---------- WitAnime ---------- -->
+        <div id="witPanel">
+          <div class="step">
+            <div class="step-head"><span class="step-no">2</span><h2><label for="witQuery">Search WitAnime</label></h2></div>
+            <div class="field">
+              <div class="input-wrap">
+                <svg class="i lead"><use href="#i-search"/></svg>
+                <input id="witQuery" class="input has-lead" type="text" spellcheck="false" autocomplete="off" maxlength="100" placeholder="Type an anime title, e.g. Solo Leveling" aria-describedby="witSearchFb">
+              </div>
+              <button class="btn primary" id="witSearch" style="min-width:104px"><svg class="i sm"><use href="#i-search"/></svg>Search</button>
+            </div>
+            <div class="feedback info" id="witSearchFb" role="status"></div>
+            <div id="witResults" style="margin-top:12px"></div>
+            <div id="witSelected" hidden></div>
+            <details class="collapse" id="witLinkBox" style="margin-top:14px">
+              <summary><svg class="i"><use href="#i-link"/></svg><span>Already have an episode link?</span><svg class="i chev"><use href="#i-chevron-down"/></svg></summary>
+              <div class="body" style="padding-top:14px">
+                <div class="field">
+                  <div class="input-wrap">
+                    <svg class="i lead"><use href="#i-link"/></svg>
+                    <input id="witUrl" class="input has-lead has-trail" type="text" spellcheck="false" autocomplete="off" placeholder="https://witanime.site/watch/anime-name/1" aria-describedby="witUrlFb" aria-label="Episode link">
+                    <span class="trail" id="witUrlIcon"></span>
+                  </div>
+                  <button class="btn" id="witPaste"><svg class="i sm"><use href="#i-clipboard"/></svg>Paste</button>
+                </div>
+                <div class="feedback info" id="witUrlFb" role="status"></div>
+                <p class="help">Open the anime on WitAnime in your browser, go to <b>any episode</b>, and copy the address from the address bar.</p>
+              </div>
+            </details>
+          </div>
+          <div class="step">
+            <div class="step-head"><span class="step-no">3</span><h2>Which episodes?</h2></div>
+            <div class="choice-grid" id="witMode" role="radiogroup" aria-label="Episodes"></div>
+            <div id="witRange" hidden style="margin-top:14px">
+              <div class="field" style="align-items:center;flex-wrap:wrap">
+                <label for="witFrom" class="muted">From episode</label><input id="witFrom" class="input num" type="number" min="1" step="1" inputmode="numeric">
+                <label for="witTo" class="muted" style="margin-left:10px">To episode</label><input id="witTo" class="input num" type="number" min="1" step="1" inputmode="numeric">
+              </div>
+              <div class="feedback" id="witRangeFb" role="status"></div>
+            </div>
+          </div>
+          <div class="step">
+            <div class="step-head"><span class="step-no">4</span><h2>Quality</h2></div>
+            <div class="choice-grid" id="witQuality" role="radiogroup" aria-label="Video quality"></div>
+            <div class="panel pad" style="margin-top:12px"><div class="row" style="padding:0;border:0">
+              <div class="txt"><div class="lbl" id="fbLbl">If a quality is not available, use a lower one</div><div class="desc">Some episodes do not offer every quality. When this is on, the downloader tries Full HD, HD, then SD instead of skipping.</div></div>
+              <label class="switch"><input type="checkbox" id="witFallback" aria-labelledby="fbLbl"><span class="track"></span></label>
+            </div></div>
+          </div>
+        </div>
+
+        <!-- ---------- 111477 ---------- -->
+        <div id="idxPanel" hidden>
+          <div class="step">
+            <div class="step-head"><span class="step-no">2</span><h2><label for="idxQuery">Find a show or movie on 111477</label></h2></div>
+            <div class="field">
+              <div class="input-wrap">
+                <svg class="i lead"><use href="#i-search"/></svg>
+                <input id="idxQuery" class="input has-lead" type="text" spellcheck="false" autocomplete="off" placeholder="Type a title, e.g. Ben 10 - or paste a folder link">
+              </div>
+              <select id="idxCat" class="select" style="width:180px;flex:none" aria-label="Category"></select>
+              <button class="btn primary" id="idxFind" style="min-width:92px"><svg class="i sm"><use href="#i-search"/></svg>Find</button>
+            </div>
+            <div class="feedback info" id="idxFindFb" role="status"></div>
+            <div id="idxResults" style="margin-top:12px"></div>
+          </div>
+          <div id="idxLoaded" hidden>
+            <div class="step"><div id="idxShowHead"></div></div>
+            <div class="step">
+              <div class="step-head"><span class="step-no">3</span><h2>Smart profile &amp; release version</h2></div>
+              <div id="smartProfileContainer"></div>
+              <div id="idxSeason" style="margin-bottom:12px"></div>
+              <div id="idxVersions"></div>
+            </div>
+            <div class="step">
+              <div class="step-head"><span class="step-no">4</span><h2>Choose episodes</h2><span class="aside count-badge" id="idxCount"></span></div>
+              <div id="idxEpisodes"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ---------- shared: destination ---------- -->
+        <div class="step" id="destStep">
+          <div class="step-head"><span class="step-no" id="destNo">5</span><h2><label for="destPath">Where should the files be saved?</label></h2></div>
+          <div class="field">
+            <div class="input-wrap">
+              <svg class="i lead"><use href="#i-folder"/></svg>
+              <input id="destPath" class="input has-lead" type="text" spellcheck="false" autocomplete="off" aria-describedby="destFb">
+            </div>
+            <button class="btn" id="destBrowse"><svg class="i sm"><use href="#i-folder-open"/></svg>Browse...</button>
+          </div>
+          <div class="feedback info" id="destFb" role="status"></div>
+          <div id="destExtra"></div>
+        </div>
+
+        <div class="step"><details class="collapse" id="advanced"><summary><svg class="i"><use href="#i-settings"/></svg><span>Advanced settings</span><span id="advBadge"></span><svg class="i chev"><use href="#i-chevron-down"/></svg></summary><div class="body" id="advBody"></div></details></div>
+
+        <div class="step">
+          <div class="step-head"><h2>Review</h2></div>
+          <div class="panel review" id="review"></div>
+        </div>
+      </div></div>
+      <div class="footer"><div class="inner">
+        <div class="why" id="why"></div>
+        <button class="btn lg" id="queueBtn"><svg class="i sm"><use href="#i-plus"/></svg><span>Add to Queue</span></button>
+        <button class="btn primary lg" id="startBtn"><svg class="i"><use href="#i-download"/></svg><span id="startLbl">Start Download</span></button>
+      </div></div>
+    </section>
+
+    <!-- ===================== QUEUE ===================== -->
+    <section class="view" id="view-queue" aria-label="Queue">
+      <div class="scroll"><div class="page" id="queuePage"></div></div>
+    </section>
+
+    <!-- ===================== WATCHLIST ===================== -->
+    <section class="view" id="view-watchlist" aria-label="Watchlist">
+      <div class="scroll"><div class="page" id="watchlistPage"></div></div>
+    </section>
+
+    <!-- ===================== LIBRARY ===================== -->
+    <section class="view" id="view-library" aria-label="Library">
+      <div class="scroll"><div class="page" id="libraryPage"></div></div>
+    </section>
+
+    <!-- ===================== DOWNLOADS ===================== -->
+    <section class="view" id="view-downloads" aria-label="Downloads">
+      <div class="scroll"><div class="page" id="dlPage"></div></div>
+    </section>
+
+    <!-- ===================== SETTINGS ===================== -->
+    <section class="view" id="view-settings" aria-label="Settings">
+      <div class="scroll"><div class="page" id="setPage"></div></div>
+    </section>
+  </main>
+</div>
+
+<!-- Source Picker Dialog -->
+<dialog id="sourceDlg" class="wide"><div class="dlg">
+  <h2 id="srcDlgTitle">Choose Source</h2>
+  <div id="srcDlgDesc" class="msg"></div>
+  <div id="srcDlgChoices" class="source-choice-list"></div>
+  <div class="acts"><button class="btn" id="srcDlgClose">Cancel</button></div>
+</div></dialog>
+
+<!-- Missing Episodes Dialog -->
+<dialog id="missingDlg"><div class="dlg">
+  <h2 id="missingDlgTitle">Missing Episodes</h2>
+  <div id="missingDlgList" class="msg" style="max-height:260px;overflow-y:auto;margin:12px 0"></div>
+  <div class="acts"><button class="btn" id="missingDlgClose">Close</button><button class="btn primary" id="missingDlgSearch">Search in Discover</button></div>
+</div></dialog>
+
+<dialog id="dlg"><div class="dlg"><h2 id="dlgTitle"></h2><div class="msg" id="dlgMsg"></div><div class="acts" id="dlgActs"></div></div></dialog>
+<dialog id="helpDlg" class="wide"><div class="dlg">
+  <h2>WitAnime Media Manager Help</h2>
+  <ol>
+    <li><b>Discover:</b> Use unified search across WitAnime and 111477 or choose a source directly.</li>
+    <li><b>Smart Profiles:</b> Balanced (1080p target), Best Quality (BluRay/Remux), or Smallest Size.</li>
+    <li><b>Queue:</b> Add multiple downloads and let them process safely in sequence.</li>
+    <li><b>Watchlist:</b> Track ongoing shows and auto-detect new episodes.</li>
+    <li><b>Library:</b> Scan your local folders, detect missing episodes, and monitor completion.</li>
+    <li><b>Media Server:</b> Connect Plex or Jellyfin to automatically refresh after downloads.</li>
+  </ol>
+  <div class="kv"><div id="aboutInfo"></div>
+  <div style="margin-top:6px">If something does not open or work: run <b>Repair setup.bat</b>. Send <b>gui_error.log</b> for assistance.</div></div>
+  <div class="acts"><button class="btn" id="openAppDir"><svg class="i sm"><use href="#i-folder-open"/></svg>Open program folder</button><button class="btn primary" id="helpClose">Close</button></div>
+</div></dialog>
+
+<div id="toasts" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>
