@@ -155,6 +155,12 @@ class ApiEndToEnd(unittest.TestCase):
         p = wait(self.api, lambda p: p["job"] and p["job"]["status"] != "running")
         self.assertEqual(p["job"]["status"], "completed"); self.assertEqual(p["job"]["counts"]["completed"], 3)
 
+    def test_wit_episodes_list(self):
+        r = self.wit(episodes=[1, 3, 5])
+        self.assertTrue(r["ok"])
+        p = wait(self.api, lambda p: p["job"] and p["job"]["status"] != "running")
+        self.assertEqual(p["job"]["status"], "completed")
+
     def test_stop(self):
         self.wit(mode="range", start="1", end="9"); time.sleep(1.2)
         self.assertTrue(self.api.stop()["ok"])

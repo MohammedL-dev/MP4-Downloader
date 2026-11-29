@@ -61,6 +61,7 @@ CATEGORY_LABELS = {"tvs": "TV series", "kdrama": "Korean drama", "asiandrama": "
 
 DEFAULTS = {
     "source": "wit", "theme": "light",
+    "wizard_completed": False,
     # WitAnime
     "wit_query": "", "url": "", "wit_mode": "onward", "start": "", "end": "", "quality": "FHD", "allow_lower": False,
     "server_checks": {k: (k not in ("mp4upload", "hexload")) for k in DEFAULT_PRIORITY},
@@ -174,6 +175,10 @@ class Settings:
             # In-memory values always reflect what the person just chose for this session; `save_error` says whether they reached the disk.
             return dict(self.data)
 
+    def get(self, key, default=None):
+        with self.lock:
+            return self.data.get(key, default)
+
     def snapshot(self):
         with self.lock:
             return json.loads(json.dumps(self.data))
@@ -274,23 +279,196 @@ _RES_RE = re.compile(r"^(?:\[EP (?P<ep>\S+)\])?\s*-> (?P<st>[A-Z][A-Z ]*[A-Z]|[a
 _PROG_RE = re.compile(r"(\d+(?:\.\d+)?)\s*MB\s*(?:(\d+(?:\.\d+)?)\s*%)?")
 
 
-def friendly_failure(status, detail):
-    low = (detail or "").lower()
-    if "1015" in low or "rate limited" in low:
-        return "The website is limiting requests. Wait about an hour before trying again."
-    if "disk" in low and ("full" in low or "space" in low):
-        return "There was not enough free disk space."
+def explain_error(status, detail, raw_text=None):
+    """
+    Transforms any technical failure into a human-friendly diagnosis:
+    Returns dict:
+      - title: Short friendly headline
+      - what_happened: Clear explanation of what went wrong in plain language
+      - safety: Reassurance about file safety
+      - action: Actionable next step for the user
+      - can_retry: Boolean indicating whether retrying may resolve the issue
+      - technical: Raw error message / technical diagnostics
+    """
+    raw = (raw_text or detail or str(status)).strip()
+    low = raw.lower()
+
+    # 1. Rate limiting / Cloudflare 1015 / 429
+    if "1015" in low or "rate limited" in low or "429" in low or "too many requests" in low:
+        return {
+            "title": "Slow Down: Website Limiting Requests",
+            "what_happened": "The website is temporarily limiting requests. Please wait a bit before trying again.",
+            "safety": "Your files are safe. Already completed episodes were saved to your folder and won't be re-downloaded.",
+            "action": "Please wait about 15 to 30 minutes before downloading again so the site limitation clears automatically.",
+            "can_retry": True,
+            "technical": raw
+        }
+
+    # 2. Disk space full
+    if ("disk" in low and ("full" in low or "space" in low)) or "no space" in low or "errno 28" in low or status == "NOSPACE":
+        return {
+            "title": "Drive Out of Space",
+            "what_happened": "There was not enough free disk space.",
+            "safety": "All your existing downloads and files are completely safe.",
+            "action": "Free up some space on your drive or choose a different folder in Settings, then click Retry.",
+            "can_retry": True,
+            "technical": raw
+        }
+
+    # 3. Connection / Network errors
+    if any(k in low for k in ("no internet", "did not answer", "connection error", "timeout", "network", "getaddrinfo", "timed out", "unreachable")) or status == "TIMEOUT":
+        return {
+            "title": "Internet Connection Interrupted",
+            "what_happened": "The website did not answer. Check your internet connection.",
+            "safety": "Your files are safe. Completed episodes are preserved and interrupted files will resume.",
+            "action": "Check your internet connection or Wi-Fi, then click Retry to continue.",
+            "can_retry": True,
+            "technical": raw
+        }
+
+    # 4. Robot check / Captcha / Turnstile
+    if "robot check" in low or "captcha" in low or "turnstile" in low or "challenge" in low:
+        return {
+            "title": "Verification Needed",
+            "what_happened": "A robot check was not completed in time.",
+            "safety": "Your downloads are safe and your progress is saved.",
+            "action": "Click Retry. When the browser window pops up, complete the verification box so the download can proceed.",
+            "can_retry": True,
+            "technical": raw
+        }
+
+    # 5. Helper browser closed
     if "browser window" in low and "closed" in low:
-        return "The browser window was closed during the download."
-    if "robot check" in low:
-        return "A robot check was not completed in time."
-    if "no internet" in low or "did not answer" in low:
-        return "The website did not answer. Check your internet connection."
-    if "could not unzip" in low:
-        return "Downloaded, but the ZIP file could not be extracted. The ZIP was kept."
-    if "permission denied" in low:
-        return "Windows would not let the program write to this folder."
-    return FRIENDLY_RESULT.get(status, "This episode could not be downloaded.")
+        return {
+            "title": "Browser Helper Was Closed",
+            "what_happened": "The browser window was closed during the download.",
+            "safety": "Your downloaded files are completely safe.",
+            "action": "Click Retry to restart the download. You can minimize the helper window, but avoid closing it.",
+            "can_retry": True,
+            "technical": raw
+        }
+
+    # 6. Archive unzipping error
+    if "could not unzip" in low or "damaged zip" in low:
+        return {
+            "title": "Could Not Extract Archive",
+            "what_happened": "Downloaded, but the ZIP file could not be extracted. The ZIP was kept.",
+            "safety": "The original ZIP file is preserved safely in your download folder so no data was lost.",
+            "action": "You can open and extract the file manually from your download folder, or click Retry to download again.",
+            "can_retry": True,
+            "technical": raw
+        }
+
+    # 7. Permission / Access denied
+    if "permission denied" in low or "access is denied" in low or "winerror 5" in low:
+        return {
+            "title": "Folder Permission Issue",
+            "what_happened": "Windows would not let the program write to this folder.",
+            "safety": "None of your files were modified or damaged. Existing downloads remain completely safe.",
+            "action": "Please choose a standard folder like your Downloads or Videos folder in Settings, then click Retry.",
+            "can_retry": True,
+            "technical": raw
+        }
+
+    # 8. File removed or dead link
+    if status == "DEAD" or "removed" in low or "deleted" in low or "404" in low:
+        return {
+            "title": "File Not Found on Server",
+            "what_happened": "The file has been removed from the download server.",
+            "safety": "All other episodes and existing files are safe.",
+            "action": "Try selecting a different download server or resolution in Settings, or try another source.",
+            "can_retry": False,
+            "technical": raw
+        }
+
+    # 9. Quality not available
+    if status == "NOT AVAILABLE" or "quality is not offered" in low or ("quality" in low and "unavailable" in low):
+        return {
+            "title": "Quality Not Available",
+            "what_happened": "This quality is not offered on the servers you selected.",
+            "safety": "All your existing downloads remain safe.",
+            "action": "Turn on 'If a quality is not available, use a lower one' in Settings or select HD / SD, then retry.",
+            "can_retry": True,
+            "technical": raw
+        }
+
+    if status == "NOT FOUND":
+        return {
+            "title": "Episode Page Not Found",
+            "what_happened": "The episode page does not exist on the website.",
+            "safety": "All your existing downloads remain safe.",
+            "action": "Check if the series is still available on the site, or try searching with another name.",
+            "can_retry": False,
+            "technical": raw
+        }
+
+    if status == "FAILED":
+        return {
+            "title": "Download Failed on All Servers",
+            "what_happened": "Every selected server failed for this episode.",
+            "safety": "Completed episodes remain safely stored on your computer.",
+            "action": "Try enabling additional download servers in Settings and retry.",
+            "can_retry": True,
+            "technical": raw
+        }
+
+    if status == "STOPPED":
+        return {
+            "title": "Download Stopped",
+            "what_happened": "Stopped before it finished.",
+            "safety": "Any episodes that completed before stopping were saved safely.",
+            "action": "Click Run again or Resume whenever you are ready.",
+            "can_retry": True,
+            "technical": raw
+        }
+
+    # 10. Default / Generic fallback
+    fb = FRIENDLY_RESULT.get(status, "This episode could not be downloaded.")
+    return {
+        "title": "Download Issue",
+        "what_happened": fb,
+        "safety": "Your files are safe. Any completed episodes have already been saved to your download folder.",
+        "action": "Click Retry to try again, or check the diagnostic details below if the problem persists.",
+        "can_retry": True,
+        "technical": raw
+    }
+
+
+def friendly_failure(status, detail):
+    return explain_error(status, detail, detail)["what_happened"]
+
+
+def find_episode_file(dest_dir, ep_id, title=""):
+    """Locate the actual downloaded media file on disk for a given episode."""
+    if not dest_dir:
+        return None
+    try:
+        base = Path(dest_dir).expanduser().resolve()
+        if not base.exists() or not base.is_dir():
+            return None
+        ep_str = str(ep_id).strip()
+        ep_num = int(ep_str) if ep_str.isdigit() else None
+        exts = {".mkv", ".mp4", ".avi", ".webm", ".ts"}
+        # Check files in dest and one level down
+        cands = [p for p in base.glob("*") if p.is_file()]
+        for sub in base.glob("*"):
+            if sub.is_dir():
+                cands.extend([p for p in sub.glob("*") if p.is_file()])
+        for p in cands:
+            if p.suffix.lower() in exts:
+                nl = p.name.lower()
+                stem = p.stem.lower()
+                if ep_num is not None:
+                    if (f"e{ep_num:02d}" in nl or f"e{ep_num}" in nl or
+                            f"episode {ep_num}" in nl or f"ep {ep_num}" in nl or
+                            f"s01e{ep_num:02d}" in nl or
+                            re.search(rf"(?:^|[^\d])0*{ep_num}(?:[^\d]|$)", stem)):
+                        return str(p)
+                elif ep_str.lower() in nl:
+                    return str(p)
+    except Exception:
+        pass
+    return None
 
 
 class JobTracker:
@@ -365,6 +543,10 @@ class JobTracker:
             e["status"], e["friendly"] = "stopped", friendly_failure(status, detail)
         else:
             e["status"], e["friendly"] = "failed", friendly_failure(status.upper(), detail)
+        if e["status"] in ("failed", "attention", "stopped"):
+            e["error_info"] = explain_error(status.upper() if status else "ERROR", detail)
+        else:
+            e["error_info"] = None
         e["stage"] = ""
         if self.current == ep_id:
             self.robot = False
@@ -544,8 +726,15 @@ class JobTracker:
         if not self.errors:
             return None
         raw = self.errors[-1]
-        return {"friendly": friendly_failure("ERROR", raw) if friendly_failure("ERROR", raw) != FRIENDLY_RESULT["ERROR"]
-                else "The download stopped because of a problem.", "technical": raw}
+        info = explain_error("ERROR", raw, raw)
+        return {
+            "friendly": info["what_happened"],
+            "technical": raw,
+            "title": info["title"],
+            "safety": info["safety"],
+            "action": info["action"],
+            "can_retry": info["can_retry"]
+        }
 
     def snapshot(self, log_from=0):
         with self.lock:
@@ -554,12 +743,20 @@ class JobTracker:
             cur = self.eps.get(self.current) if self.current else None
             waiting = [e["id"] for e in self.eps.values() if e["status"] == "active" and e.get("stage") == "countdown"
                        and e["id"] != self.current]
+            ep_list = []
+            for i in self.order:
+                e_copy = dict(self.eps[i])
+                if e_copy["status"] in ("completed", "skipped") and not e_copy.get("file_path"):
+                    found = find_episode_file(self.dest, e_copy["id"], self.title)
+                    if found:
+                        e_copy["file_path"] = found
+                ep_list.append(e_copy)
             return {
                 "source": self.source, "title": self.title, "subtitle": self.subtitle,
                 "quality": self.quality_label, "dest": self.dest, "links_only": self.links_only,
                 "status": self.status, "stage": self.stage, "stage_text": self.stage_text,
                 "current": self.current, "current_label": cur["label"] if cur else None,
-                "episodes": [dict(self.eps[i]) for i in self.order], "counts": c, "done": done,
+                "episodes": ep_list, "counts": c, "done": done,
                 "robot_check": self.robot, "browser_visible": self.browser_visible,
                 "mb": self.mb, "percent": self.percent,
                 "speed": round(self.speed, 2) if self.speed is not None else None,
@@ -686,6 +883,44 @@ class Api:
         return {"ok": True, "settings": st, "saved": not self.settings.save_error, "save_error": self.settings.save_error}
 
     @_guard
+    def is_wizard_completed(self):
+        return {"ok": True, "completed": bool(self.settings.get("wizard_completed", False))}
+
+    @_guard
+    def complete_wizard(self, prefs=None):
+        p = prefs or {}
+        patch = {"wizard_completed": True}
+        if "dir" in p and p["dir"]:
+            d = str(p["dir"]).strip()
+            patch["dir"] = d
+            if not p.get("dir_idx"):
+                patch["dir_idx"] = str(Path(d) / "Series")
+        if "dir_idx" in p and p["dir_idx"]:
+            patch["dir_idx"] = str(p["dir_idx"]).strip()
+        if "quality" in p and p["quality"]:
+            patch["quality"] = p["quality"]
+        if "allow_lower" in p:
+            patch["allow_lower"] = bool(p["allow_lower"])
+        if "pref_audio" in p:
+            patch["pref_audio"] = str(p["pref_audio"]).strip()
+        if "sub_auto" in p:
+            patch["sub_auto"] = bool(p["sub_auto"])
+        if "sub_langs" in p and isinstance(p["sub_langs"], list):
+            patch["sub_langs"] = p["sub_langs"]
+        if "pref_target_res" in p:
+            try:
+                patch["pref_target_res"] = int(p["pref_target_res"])
+            except (ValueError, TypeError):
+                pass
+        st = self.settings.update(patch)
+        return {"ok": True, "settings": st, "saved": not self.settings.save_error}
+
+    @_guard
+    def reset_wizard(self):
+        st = self.settings.update({"wizard_completed": False})
+        return {"ok": True, "settings": st, "saved": not self.settings.save_error}
+
+    @_guard
     def validate_folder(self, path):
         return {"ok": True, **validate_folder(path)}
 
@@ -741,6 +976,21 @@ class Api:
         else:
             subprocess.Popen(["xdg-open", str(base)])
         return {"ok": True, "opened": str(base)}
+
+    @_guard
+    def open_file(self, path):
+        if not path:
+            return {"ok": False, "error": "No file path provided."}
+        target = Path(path).expanduser().resolve()
+        if not target.exists() or not target.is_file():
+            return {"ok": False, "error": f"The file '{target.name}' does not exist on disk."}
+        if IS_WIN:
+            os.startfile(str(target))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return {"ok": True, "opened": str(target)}
 
     # ------------------------------------------------------------------------------------- polling
     def _busy(self):
@@ -802,7 +1052,16 @@ class Api:
                     "error": "That does not look like a WitAnime episode link. It should look like https://witanime.site/watch/anime-name/1"}
         url, slug = m.group(0), m.group(1)
         start = end = None
-        if o.get("mode") == "range":
+        episodes = None
+        if o.get("episodes"):
+            try:
+                episodes = sorted({int(x) for x in o["episodes"] if int(x) >= 1})
+                if episodes:
+                    start = episodes[0]
+                    end = episodes[-1]
+            except (ValueError, TypeError):
+                episodes = None
+        if not episodes and o.get("mode") == "range":
             try:
                 start = int(o["start"]) if str(o.get("start", "")).strip() else None
                 end = int(o["end"]) if str(o.get("end", "")).strip() else None
@@ -831,12 +1090,15 @@ class Api:
         cmd = build_command(console_python(), url, start, end, o.get("quality", "FHD"), ",".join(servers), out_dir,
                             bool(o.get("allow_lower")), bool(o.get("links_only")), bool(o.get("detailed")),
                             o.get("browser", "auto"), bool(o.get("unzip", True)), bool(o.get("keep_zip")),
-                            bool(o.get("show_browser")), parallel)
+                            bool(o.get("show_browser")), parallel, episodes=episodes)
         cmd[2] = str(SCRIPT_WIT)
         self.settings.update({k: o[k] for k in ("url", "quality", "allow_lower", "parallel", "unzip", "keep_zip", "links_only",
                                                 "detailed", "show_browser", "browser", "dir") if k in o})
-        rng = ("from the linked episode onward" if start is None and end is None else
-               f"episodes {start or 'link'}-{end or 'last'}")
+        if episodes:
+            rng = f"{len(episodes)} episodes" if len(episodes) > 3 else f"episodes {', '.join(str(e) for e in episodes)}"
+        else:
+            rng = ("from the linked episode onward" if start is None and end is None else
+                   f"episodes {start or 'link'}-{end or 'last'}")
         shown = " ".join(str(o.get("title") or "").split())[:200] or pretty_title(slug)     # real title from the search
         tr = JobTracker("wit", shown, o.get("quality", "FHD"), out_dir, links_only=bool(o.get("links_only")),
                         subtitle=f"WitAnime - {rng}")

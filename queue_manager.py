@@ -440,11 +440,12 @@ class QueueManager:
             keep_zip = bool(payload.get("keep_zip", False))
             show_browser = bool(payload.get("show_browser", False))
             parallel = int(payload.get("parallel", 3))
+            episodes = payload.get("episodes")
 
             cmd = build_command(
                 console_python(), url, start, end, quality, servers, dest_dir,
                 allow_lower, links_only, detailed, browser, unzip, keep_zip,
-                show_browser, parallel
+                show_browser, parallel, episodes=episodes
             )
             cmd[2] = str(SCRIPT_WIT)
             tracker = JobTracker("wit", item["title"], quality, dest_dir, links_only=links_only, subtitle=item.get("subtitle", ""))

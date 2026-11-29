@@ -64,7 +64,8 @@ class LineFeeder:
 
 def build_command(python_exe, url, start, end, quality, servers, out_dir,
                   allow_lower, links_only, detailed, browser="auto",
-                  unzip=True, keep_zip=False, show_browser=False, parallel=3):
+                  unzip=True, keep_zip=False, show_browser=False, parallel=3,
+                  episodes=None):
     cmd = [python_exe, "-u", str(SCRIPT), url,
            "--quality", quality, "--servers", servers, "--out", str(out_dir),
            "--browser", browser, "--parallel", str(parallel)]
@@ -72,6 +73,8 @@ def build_command(python_exe, url, start, end, quality, servers, out_dir,
         cmd += ["--start", str(start)]
     if end:
         cmd += ["--end", str(end)]
+    if episodes:
+        cmd += ["--episodes", ",".join(str(e) for e in episodes)]
     if allow_lower:
         cmd.append("--allow-lower")
     if links_only:

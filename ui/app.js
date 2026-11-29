@@ -23,7 +23,31 @@ function fmtSize(b) {
 const fmtMB = mb => mb >= 1024 ? (mb / 1024).toFixed(2) + ' GB' : mb.toFixed(1) + ' MB';
 const pad2 = n => String(n).padStart(2, '0');
 const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + 's')}`;
-const WIT_RE = /https?:\/\/[^\/\s]+\/watch\/([^\/?#\s]+)\/(\d+)/;
+const WIT_RE = /https?:\/\/[^\/\s]+\/(?:watch|episode)\/([^\/?#\s]+)\/(\d+)/;
+function parseWitUrl(str) {
+  if (!str) return null;
+  let u = String(str).trim();
+  if (!u) return null;
+  if (!/^https?:\/\//i.test(u) && /^(?:www\.)?[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\//i.test(u)) {
+    u = 'https://' + u;
+  }
+  const watchMatch = u.match(/https?:\/\/[^\/\s]+\/(?:watch|episode)\/([^\/?#\s]+)(?:\/(\d+))?/i);
+  if (watchMatch) {
+    const slug = watchMatch[1];
+    const ep = watchMatch[2] ? parseInt(watchMatch[2], 10) : 1;
+    return { type: 'watch', url: u, slug, ep, kind: 'anime' };
+  }
+  const pageMatch = u.match(/https?:\/\/[^\/\s]+\/(anime|movie)\/([^\/?#\s]+)/i);
+  if (pageMatch) {
+    const kind = pageMatch[1].toLowerCase();
+    const slug = pageMatch[2].replace(/\/+$/, '');
+    return { type: 'page', url: u, slug, ep: 1, kind };
+  }
+  if (/^https?:\/\//i.test(u)) {
+    return { type: 'unknown_url', url: u };
+  }
+  return null;
+}
 const prettySlug = s => s.replace(/[-_]+/g, ' ').trim().split(/\s+/).map(w => /^[a-z]/.test(w) ? w[0].toUpperCase() + w.slice(1) : w).join(' ');
 
 function toast(msg, kind = '', ms = 4200) {
@@ -52,7 +76,7 @@ const S = {
   idx: { phase: 'idle', cands: [], cand: null, show: null, scope: null, absolute: false, movie: false, versions: [], vid: null,
          eps: [], sel: new Set(), summary: null, hint: '', spec: '', specNote: '', last: null, error: '', total: 0,
          tm: { phase: 'idle', q: '', results: [], ref: null, error: '', tok: 0, helperId: 0, skipped: [], problem: '' } },
-  wit: { phase: 'idle', query: '', results: [], total: null, error: '', anime: null, opening: null, tok: 0 },
+  wit: { phase: 'idle', query: '', results: [], total: null, error: '', anime: null, opening: null, tok: 0, eps: [], sel: new Set(), spec: '', specNote: null, hint: 'Examples: 1-12 or 1,3,5-8', last: null },
   audio: {}, helper: null, handledHelper: 0, cooldowns: {},
   job: null, jobStarted: null, logSeq: 0, logText: '', lastStart: null, unseen: null, openWhy: new Set(), prevStatus: null,
   
@@ -240,12 +264,82 @@ function witTitle() {
   return A && c.valid && c.slug === A.slug ? A.title : c.title;
 }
 function setWitUrl(url) {
-  $('#witUrl').value = url; set({ url });
+  if ($('#witUrl')) $('#witUrl').value = url || '';
+  S.st.url = url || '';
+  if (!S.wit) S.wit = {};
+  S.wit.url = url || '';
+  set({ url: url || '' });
   renderWitUrl(); renderWitChoices(); renderDestExtra(); renderReview();
 }
 async function witSearch() {
-  const W = S.wit, q = $('#witQuery').value.trim();
-  if (!q) { W.error = 'Type an anime name or keyword to search.'; W.phase = W.results.length ? 'results' : 'idle'; renderWitSearch(); $('#witQuery').focus(); return; }
+  const W = S.wit, q = ($('#witQuery').value || '').trim();
+  if (!q) { W.error = 'Type an anime name or paste a link to search.'; W.phase = W.results.length ? 'results' : 'idle'; renderWitSearch(); $('#witQuery').focus(); return; }
+
+  const parsedUrl = parseWitUrl(q);
+  if (parsedUrl) {
+    if (parsedUrl.type === 'unknown_url') {
+      W.phase = 'failed';
+      W.error = 'That does not look like a WitAnime link. Please paste a valid WitAnime anime or episode link, or type a title to search.';
+      renderWitSearch();
+      return;
+    }
+    const tok = ++W.tok;
+    Object.assign(W, { phase: 'searching', query: q, error: '', results: [], total: null, anime: null, opening: parsedUrl.slug });
+    set({ wit_query: q });
+    renderWitSearch();
+    renderReview();
+
+    const r = await call('wit_open', parsedUrl.kind, parsedUrl.slug);
+    if (tok !== W.tok) return;
+    W.opening = null;
+
+    if (r.ok && r.anime) {
+      const a = r.anime;
+      W.anime = a;
+      W.phase = 'idle';
+      W.eps = (a.episodes && a.episodes.length) ? [...a.episodes] : Array.from({length: a.count || (a.last - a.first + 1)}, (_, idx) => (a.first || 1) + idx);
+      W.sel = new Set(W.eps);
+      W.spec = '';
+      W.specNote = null;
+      const targetUrl = parsedUrl.type === 'watch' ? parsedUrl.url : a.watch_url;
+      setWitUrl(targetUrl);
+      renderWitSearch();
+      renderWitEpisodes();
+      renderReview();
+      toast(`${a.title}: ${plural(a.count, 'episode')} available.`, 'ok', 3200);
+    } else {
+      if (parsedUrl.type === 'watch' && parsedUrl.slug) {
+        const fallbackAnime = {
+          title: prettySlug(parsedUrl.slug),
+          slug: parsedUrl.slug,
+          first: 1,
+          last: Math.max(parsedUrl.ep || 1, 12),
+          count: Math.max(parsedUrl.ep || 1, 12),
+          episodes: Array.from({length: Math.max(parsedUrl.ep || 1, 12)}, (_, i) => i + 1),
+          watch_url: parsedUrl.url,
+          info: {},
+          genres: []
+        };
+        W.anime = fallbackAnime;
+        W.phase = 'idle';
+        W.eps = fallbackAnime.episodes;
+        W.sel = new Set(W.eps);
+        W.spec = '';
+        W.specNote = null;
+        setWitUrl(parsedUrl.url);
+        renderWitSearch();
+        renderWitEpisodes();
+        renderReview();
+        toast(`Loaded link: ${fallbackAnime.title}`, 'ok', 3200);
+      } else {
+        W.phase = 'failed';
+        W.error = (r && r.error) || 'Could not load this anime link. Please check the address or try searching by title.';
+        renderWitSearch();
+      }
+    }
+    return;
+  }
+
   const tok = ++W.tok;
   Object.assign(W, { phase: 'searching', query: q, error: '', results: [], total: null, anime: null, opening: null });
   set({ wit_query: q }); renderWitSearch(); renderReview();
@@ -273,13 +367,19 @@ async function witPick(i) {
   W.opening = null;
   if (!r.ok) { W.error = r.error || 'Could not open this anime.'; renderWitSearch(); toast(W.error, 'err', 6500); return; }
   const a = r.anime; if (!a.poster && c.poster) a.poster = c.poster;
-  W.anime = a; $('#witLinkBox').open = false;
+  W.anime = a; if ($('#witLinkBox')) $('#witLinkBox').open = false;
+  W.eps = (a.episodes && a.episodes.length) ? [...a.episodes] : Array.from({length: a.count || (a.last - a.first + 1)}, (_, idx) => (a.first || 1) + idx);
+  W.sel = new Set(W.eps);
+  W.spec = '';
+  W.specNote = null;
   setWitUrl(a.watch_url); renderWitSearch();
+  renderWitEpisodes();
   toast(`${a.title}: ${plural(a.count, 'episode')} found.`, 'ok', 3200);
 }
 function witClear() {
-  const W = S.wit; W.tok++; Object.assign(W, { anime: null, opening: null, error: '', phase: W.results.length ? 'results' : 'idle' });
-  renderWitSearch(); renderWitRange(); renderReview(); $('#witQuery').focus();
+  const W = S.wit; W.tok++; Object.assign(W, { anime: null, opening: null, error: '', phase: W.results.length ? 'results' : 'idle', eps: [], sel: new Set(), spec: '', specNote: null });
+  setWitUrl('');
+  renderWitSearch(); renderWitEpisodes(); renderReview(); $('#witQuery').focus();
 }
 function witCardHtml(c, i) {
   const W = S.wit, busy = W.opening === c.slug;
@@ -331,53 +431,207 @@ function renderWitSearch0() {
 
 // ---------------------------------------------------------------------------------------- WitAnime
 function witCheck() {
-  const url = ($('#witUrl').value || '').trim();
+  const url = (S.st.url || (S.wit && S.wit.url) || ($('#witUrl') && $('#witUrl').value) || '').trim();
   const m = url.match(WIT_RE);
   return { url, valid: !!m, slug: m && m[1], ep: m && +m[2], title: m && prettySlug(m[1]) };
 }
 function renderWitUrl() {
   const c = witCheck(), inp = $('#witUrl'), fb = $('#witUrlFb'), ic = $('#witUrlIcon');
-  inp.classList.toggle('valid', c.valid); inp.classList.toggle('invalid', !!c.url && !c.valid);
-  ic.innerHTML = c.valid ? `<span class="ic-ok">${icon('circle-check')}</span>` : '';
-  if (c.valid) { fb.className = 'feedback ok'; fb.innerHTML = `${icon('circle-check', 'sm')}<span>Link recognized: <b>${esc(c.title)}</b>, episode ${c.ep}</span>`; }
-  else if (c.url) { fb.className = 'feedback warn'; fb.innerHTML = `${icon('alert', 'sm')}<span>This does not look like a WitAnime episode link yet.</span>`; }
-  else { fb.className = 'feedback info'; fb.innerHTML = ''; }
+  if (inp) {
+    inp.classList.toggle('valid', c.valid); inp.classList.toggle('invalid', !!c.url && !c.valid);
+  }
+  if (ic) ic.innerHTML = c.valid ? `<span class="ic-ok">${icon('circle-check')}</span>` : '';
+  if (fb) {
+    if (c.valid) { fb.className = 'feedback ok'; fb.innerHTML = `${icon('circle-check', 'sm')}<span>Link recognized: <b>${esc(c.title)}</b>, episode ${c.ep}</span>`; }
+    else if (c.url) { fb.className = 'feedback warn'; fb.innerHTML = `${icon('alert', 'sm')}<span>This does not look like a WitAnime episode link yet.</span>`; }
+    else { fb.className = 'feedback info'; fb.innerHTML = ''; }
+  }
 }
 function renderWitChoices() {
-  const c = witCheck(), mode = S.st.wit_mode;
-  $('#witMode').innerHTML = [
-    ['onward', 'From the linked episode to the last one', c.valid ? `Starts at episode ${c.ep} and continues to the end.` : 'Starts at the episode in your link and continues to the end.'],
-    ['range', 'Choose a custom range', 'Pick the first and last episode yourself.'],
-  ].map(([id, t, d]) => `<button class="choice" role="radio" aria-checked="${mode === id}" data-act="witmode" data-id="${id}"><span class="radio"></span><span><span class="t">${t}</span><span class="d" style="display:block">${d}</span></span></button>`).join('');
-  $('#witRange').hidden = mode !== 'range';
-  $('#witFrom').placeholder = c.valid ? String(c.ep) : '1'; $('#witTo').placeholder = 'Last';
   const q = [['FHD', 'FHD', 'Best quality, largest files'], ['HD', 'HD', 'Good quality, smaller files'], ['SD', 'SD', 'Lowest quality, smallest files']];
   $('#witQuality').innerHTML = q.map(([id, t, d]) => `<button class="choice" role="radio" aria-checked="${S.st.quality === id}" data-act="quality" data-id="${id}"><span class="radio"></span><span><span class="t">${t}${id === 'FHD' ? ' <span class="pill accent">Recommended</span>' : ''}</span><span class="d" style="display:block">${d}</span></span></button>`).join('');
   $('#witFallback').checked = !!S.st.allow_lower;
-  renderWitRange();
+  renderWitEpisodes();
 }
-function witRange() {
-  if (S.st.wit_mode !== 'range') return { ok: true, start: null, end: null };
-  const a = String(S.st.start ?? '').trim(), b = String(S.st.end ?? '').trim();
-  const start = a === '' ? null : Number(a), end = b === '' ? null : Number(b);
-  if ((start !== null && (!Number.isInteger(start) || start < 1)) || (end !== null && (!Number.isInteger(end) || end < 1)))
-    return { ok: false, msg: 'Episode numbers must be whole numbers starting at 1.' };
-  if (start !== null && end !== null && end < start) return { ok: false, msg: '"To" must not be smaller than "From".' };
-  return { ok: true, start, end };
-}
-function renderWitRange() {
-  const r = witRange(), fb = $('#witRangeFb'), c = witCheck(), A = S.wit.anime && c.valid && c.slug === S.wit.anime.slug ? S.wit.anime : null;
-  $('#witFrom').classList.toggle('invalid', !r.ok); $('#witTo').classList.toggle('invalid', !r.ok);
-  if (r.ok && A && S.st.wit_mode === 'range' && ((r.end && r.end > A.last) || (r.start && r.start > A.last) || (r.end && r.end < A.first))) {
-    fb.className = 'feedback warn'; fb.innerHTML = `${icon('alert', 'sm')}<span>This anime currently lists episodes ${A.first} to ${A.last}.</span>`; return;
+
+// ---------------------------------------------------------------------------------------- WitAnime: episodes
+function parseWitSpec(text) {
+  const s = String(text || '').trim();
+  if (!s) return { ok: false, error: 'Type an episode number or range, e.g. 1-12 or 1,3,5-8' };
+  const parts = s.split(/[\s,]+/);
+  const eps = new Set();
+  for (const part of parts) {
+    if (!part) continue;
+    const rangeMatch = part.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (rangeMatch) {
+      const a = parseInt(rangeMatch[1], 10), b = parseInt(rangeMatch[2], 10);
+      if (a < 1 || b < 1) return { ok: false, error: 'Episode numbers start at 1.' };
+      const [lo, hi] = a <= b ? [a, b] : [b, a];
+      if (hi - lo > 500) return { ok: false, error: 'Range is too large.' };
+      for (let i = lo; i <= hi; i++) eps.add(i);
+    } else if (/^\d+$/.test(part)) {
+      const n = parseInt(part, 10);
+      if (n < 1) return { ok: false, error: 'Episode numbers start at 1.' };
+      eps.add(n);
+    } else {
+      return { ok: false, error: `Could not understand "${part}". Use formats like 1-12 or 1, 3, 5.` };
+    }
   }
-  if (!r.ok) { fb.className = 'feedback err'; fb.innerHTML = `${icon('alert', 'sm')}<span>${esc(r.msg)}</span>`; }
-  else if (S.st.wit_mode === 'range') {
-    const from = r.start ?? (c.valid ? c.ep : null);
+  if (!eps.size) return { ok: false, error: 'No valid episode numbers found.' };
+  return { ok: true, eps: Array.from(eps).sort((a, b) => a - b) };
+}
+
+function renderWitEpisodes() {
+  const W = S.wit, box = $('#witEpisodes');
+  if (!box) return;
+  const c = witCheck();
+  const A = W.anime;
+
+  if (!A && !c.valid) {
+    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('film', 'lg')}</div><h3>Find an anime first</h3><p>Search for an anime above or enter an episode link to choose episodes.</p></div>`;
+    updateWitCount();
+    return;
+  }
+
+  if (!W.eps || !W.eps.length) {
+    if (A && A.episodes && A.episodes.length) {
+      W.eps = [...A.episodes];
+    } else if (A && A.last) {
+      W.eps = Array.from({ length: A.last - (A.first || 1) + 1 }, (_, i) => (A.first || 1) + i);
+    } else if (c.valid) {
+      const maxEp = Math.max(c.ep || 1, 12);
+      W.eps = Array.from({ length: maxEp }, (_, i) => i + 1);
+    }
+  }
+
+  if (!W.sel || W.sel.size === 0) {
+    W.sel = new Set(W.eps);
+  }
+
+  const chips = `<div class="eps">${W.eps.map(ep => `<button class="ep" data-act="witep" data-k="${ep}" aria-pressed="${W.sel.has(ep)}" title="Episode ${ep}">${pad2(ep)}</button>`).join('')}</div>`;
+
+  box.innerHTML = `<div class="panel">
+    <div class="toolbar">
+      <button class="btn sm" data-act="witselall">Select all</button>
+      <button class="btn sm" data-act="witclearsel">Clear selection</button>
+      <span class="grow"></span>
+      <label class="muted small" for="witSpec">Custom range</label>
+      <input id="witSpec" class="input sm" style="width:200px" placeholder="e.g. 1-6, 9, 11" value="${esc(W.spec || '')}" autocomplete="off" spellcheck="false">
+      <button class="btn sm" id="witSpecApply" data-act="applywitspec">Apply</button>
+    </div>
+    <div class="feedback info" id="witSpecFb" style="padding:0 16px;margin:6px 0 0" title="${esc(W.hint || 'Examples: 1-12 or 1,3,5-8')}"></div>
+    <div class="eps-wrap">${chips}</div>
+  </div>`;
+
+  renderWitSpecNote();
+  updateWitCount();
+}
+
+function renderWitSpecNote() {
+  const fb = $('#witSpecFb');
+  if (!fb) return;
+  const W = S.wit;
+  if (W.specNote) {
+    fb.className = 'feedback ' + (W.specNote.kind || 'warn');
+    fb.innerHTML = `${icon(W.specNote.kind === 'err' ? 'alert' : 'info', 'sm')}<span>${esc(W.specNote.text)}</span>`;
+  } else {
     fb.className = 'feedback info';
-    fb.innerHTML = from ? `<span>${r.end ? `Episodes ${from} to ${r.end}` : `Episode ${from} to the last one`}.</span>` : '<span>Leave “From” empty to start at the episode in your link.</span>';
-  } else if (A) { fb.className = 'feedback info'; fb.innerHTML = `<span>${A.count === 1 ? `Episode ${A.first} is available.` : `Episodes ${A.first} to ${A.last} are available (${A.count} in total).`}</span>`; }
-  else fb.innerHTML = '';
+    fb.innerHTML = `<span class="faint">${esc(W.hint || 'Examples: 1-12 or 1,3,5-8')}</span>`;
+  }
+}
+
+function syncWitChips() {
+  $$('.ep', $('#witEpisodes')).forEach(b => b.setAttribute('aria-pressed', String(S.wit.sel.has(+b.dataset.k))));
+  updateWitCount();
+  renderReview();
+}
+
+function updateWitCount() {
+  const W = S.wit, el = $('#witCount');
+  if (!el) return;
+  const c = witCheck();
+  if (!W.anime && !c.valid) { el.innerHTML = ''; return; }
+  const n = W.sel ? W.sel.size : 0;
+  const tot = W.eps ? W.eps.length : 0;
+  el.innerHTML = `<b>${n}</b> of ${plural(tot, 'episode')} selected`;
+}
+
+function toggleWitEp(ep, shift) {
+  const W = S.wit;
+  ep = Number(ep);
+  if (shift && W.last && W.eps.includes(W.last)) {
+    const a = W.eps.indexOf(W.last), b = W.eps.indexOf(ep), [lo, hi] = a < b ? [a, b] : [b, a], on = !W.sel.has(ep);
+    W.eps.slice(lo, hi + 1).forEach(k => on ? W.sel.add(k) : W.sel.delete(k));
+  } else {
+    W.sel.has(ep) ? W.sel.delete(ep) : W.sel.add(ep);
+  }
+  W.last = ep;
+  W.specNote = '';
+  syncWitChips();
+  renderWitSpecNote();
+}
+
+function selectAllWit() {
+  S.wit.sel = new Set(S.wit.eps);
+  S.wit.specNote = '';
+  syncWitChips();
+  renderWitSpecNote();
+}
+
+function clearSelWit() {
+  S.wit.sel = new Set();
+  S.wit.specNote = '';
+  syncWitChips();
+  renderWitSpecNote();
+}
+
+function applyWitSpec() {
+  const W = S.wit, inp = $('#witSpec'), text = (inp ? inp.value : W.spec || '').trim();
+  W.spec = text;
+  if (!text) return;
+  const r = parseWitSpec(text);
+  if (!r.ok) {
+    W.specNote = { kind: 'err', text: r.error };
+    renderWitSpecNote();
+    return;
+  }
+  if (W.eps && W.eps.length) {
+    const avail = new Set(W.eps);
+    const matched = r.eps.filter(e => avail.has(e));
+    if (matched.length) {
+      W.sel = new Set(matched);
+      W.specNote = { kind: 'ok', text: `${plural(matched.length, 'episode')} selected.` };
+    } else {
+      W.specNote = { kind: 'warn', text: `None of those episodes exist in this anime (${W.eps[0]} to ${W.eps[W.eps.length - 1]}).` };
+    }
+  } else {
+    W.eps = r.eps;
+    W.sel = new Set(r.eps);
+    W.specNote = { kind: 'ok', text: `${plural(r.eps.length, 'episode')} selected.` };
+  }
+  syncWitChips();
+  renderWitSpecNote();
+}
+
+function witSelectionText() {
+  const W = S.wit;
+  if (!W.sel || !W.sel.size) return 'No episodes selected';
+  const arr = Array.from(W.sel).sort((a, b) => a - b);
+  if (W.eps && arr.length === W.eps.length && W.eps.length > 1) {
+    return `All ${arr.length} episodes (${arr[0]} to ${arr[arr.length - 1]})`;
+  }
+  const ranges = [];
+  let start = arr[0], prev = arr[0];
+  for (let i = 1; i < arr.length; i++) {
+    if (arr[i] === prev + 1) {
+      prev = arr[i];
+    } else {
+      ranges.push(start === prev ? String(start) : `${start}-${prev}`);
+      start = prev = arr[i];
+    }
+  }
+  ranges.push(start === prev ? String(start) : `${start}-${prev}`);
+  return `${arr.length} ${plural(arr.length, 'episode')} (${ranges.join(', ')})`;
 }
 
 // ---------------------------------------------------------------------------------------- servers (shared)
@@ -789,7 +1043,7 @@ function readiness() {
   const dc = S.destCheck[S.source];
   if (S.source === 'wit') {
     const c = witCheck(); if (!c.valid) return { ok: false, text: 'Search for an anime and choose it to continue.' };
-    if (!witRange().ok) return { ok: false, text: 'Fix the episode range to continue.' };
+    if (!S.wit.sel || !S.wit.sel.size) return { ok: false, text: 'Select at least one episode to continue.' };
     if (!Object.values(S.st.server_checks || {}).some(Boolean)) return { ok: false, text: 'Turn on at least one download server in Advanced settings.' };
     if (!S.st.dir || (dc && !dc.ok)) return { ok: false, text: 'Choose a valid folder to save the files.' };
     return { ok: true, text: `Ready: <b>${esc(witTitle())}</b>` };
@@ -806,8 +1060,8 @@ function renderReview() {
   const R = (k, v, sub) => `<div class="rv"><div class="k">${k}</div><div class="v ${v ? '' : 'missing'}">${v || 'Not chosen yet'}${sub ? `<span class="sub">${sub}</span>` : ''}</div></div>`;
   let h;
   if (S.source === 'wit') {
-    const c = witCheck(), r = witRange();
-    const eps = !c.valid ? '' : S.st.wit_mode === 'onward' || !r.ok ? `Episode ${c.ep} to the last` : `${r.start ? 'Episode ' + r.start : 'Episode ' + c.ep} ${r.end ? 'to ' + r.end : 'to the last'}`;
+    const c = witCheck();
+    const eps = witSelectionText();
     const base = (S.st.dir || '').replace(/[\\/]+$/, ''), sep = base.includes('\\') ? '\\' : '/';
     h = R('Show', c.valid ? esc(witTitle()) : '') + R('Source', 'WitAnime') + R('Episodes', esc(eps)) +
       R('Quality', esc(S.st.quality), S.st.allow_lower ? 'Uses a lower quality if this one is not available' : '') +
@@ -837,8 +1091,11 @@ async function startDownload() {
   btn.disabled = true;
   let r, src = S.source;
   if (src === 'wit') {
-    const c = witCheck(), rg = witRange();
-    const o = { url: c.url, mode: S.st.wit_mode, start: rg.start ?? '', end: rg.end ?? '', quality: S.st.quality, allow_lower: S.st.allow_lower, servers: S.st.server_checks,
+    const c = witCheck();
+    const selArr = Array.from(S.wit.sel || []).sort((a, b) => a - b);
+    if (!selArr.length) { toast('Please select at least one episode to download.', 'err'); return; }
+    const start = selArr[0], end = selArr[selArr.length - 1];
+    const o = { url: c.url, mode: 'range', start, end, episodes: selArr, quality: S.st.quality, allow_lower: S.st.allow_lower, servers: S.st.server_checks,
       title: c.valid ? witTitle() : '', priority: S.st.server_priority, parallel: S.st.parallel, browser: S.st.browser, unzip: S.st.unzip, keep_zip: S.st.keep_zip, links_only: S.st.links_only,
       detailed: S.st.detailed, show_browser: S.st.show_browser, dir: S.st.dir };
     set({ url: c.url });
@@ -864,8 +1121,11 @@ async function addToQueue() {
   if (!rd.ok) { toast(rd.text, 'err'); return; }
   let r, src = S.source;
   if (src === 'wit') {
-    const c = witCheck(), rg = witRange();
-    const o = { url: c.url, mode: S.st.wit_mode, start: rg.start ?? '', end: rg.end ?? '', quality: S.st.quality, allow_lower: S.st.allow_lower,
+    const c = witCheck();
+    const selArr = Array.from(S.wit.sel || []).sort((a, b) => a - b);
+    if (!selArr.length) { toast('Please select at least one episode to queue.', 'err'); return; }
+    const start = selArr[0], end = selArr[selArr.length - 1];
+    const o = { url: c.url, mode: 'range', start, end, episodes: selArr, quality: S.st.quality, allow_lower: S.st.allow_lower,
       servers: S.st.server_checks, title: c.valid ? witTitle() : '', priority: S.st.server_priority, parallel: S.st.parallel,
       browser: S.st.browser, unzip: S.st.unzip, keep_zip: S.st.keep_zip, links_only: S.st.links_only, detailed: S.st.detailed,
       show_browser: S.st.show_browser, dir: S.st.dir, poster_url: S.wit.anime ? S.wit.anime.poster : '' };
@@ -1113,8 +1373,13 @@ async function showLibraryDetail(itemId) {
   if (!eps.length) {
     h = '<p class="muted">No episode files found in this directory.</p>';
   } else {
-    h = `<div class="mono small" style="max-height:240px;overflow-y:auto;line-height:1.6">` +
-      eps.map(e => `<div>${icon(e.is_missing ? 'circle-x' : 'circle-check', 'sm')} S${pad2(e.season_number)}E${pad2(e.episode_number)}: ${esc(e.file_name || 'Missing Episode')}</div>`).join('') +
+    h = `<div class="mono small" style="max-height:260px;overflow-y:auto;line-height:1.8">` +
+      eps.map(e => `
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border)">
+          <span>${icon(e.is_missing ? 'circle-x' : 'circle-check', 'sm')} S${pad2(e.season_number)}E${pad2(e.episode_number)}: ${esc(e.file_name || 'Missing Episode')}</span>
+          ${e.file_path ? `<button class="btn sm primary btn-play" data-act="playfile" data-path="${esc(e.file_path)}" style="padding:2px 8px;font-size:11px">${icon('play', 'sm')}Play</button>` : ''}
+        </div>
+      `).join('') +
       `</div>`;
   }
   $('#missingDlgList').innerHTML = h;
@@ -1137,8 +1402,39 @@ function epRow(e, j) {
     case 'stopped': ic = `<span class="ic-warn">${icon('stop')}</span>`; info = esc(e.friendly || 'Stopped'); break;
     default: ic = `<span class="ic-muted">${icon('circle')}</span>`; info = j.status === 'running' ? 'Waiting' : 'Not started';
   }
-  const hasWhy = (e.status === 'failed' || e.status === 'attention') && e.detail;
-  return `<div class="eprow ${e.status}"><span class="st">${ic}</span><span class="nm">${label}</span><span class="info">${info}${hasWhy ? ` <button class="why-btn" data-act="why" data-id="${esc(e.id)}">${open ? 'Hide details' : 'Details'}</button>` : ''}${open && hasWhy ? `<div class="mono small muted" style="margin-top:4px;white-space:pre-wrap;word-break:break-word">${esc(e.detail)}</div>` : ''}</span></div>`;
+  const hasWhy = (e.status === 'failed' || e.status === 'attention' || e.status === 'stopped') && (e.detail || e.error_info);
+  const playBtn = ((e.status === 'completed' || e.status === 'skipped') && e.file_path)
+    ? ` <button class="btn sm primary btn-play" data-act="playfile" data-path="${esc(e.file_path)}" style="margin-left:auto;padding:3px 8px;font-size:11.5px">${icon('play', 'sm')}Play</button>`
+    : '';
+
+  let errBox = '';
+  if (open && hasWhy) {
+    const err = e.error_info || {
+      title: 'Episode Issue',
+      what_happened: e.friendly || 'This episode could not be downloaded.',
+      safety: 'Your files are safe. Already completed episodes were saved to your folder.',
+      action: 'Click Retry or try choosing another quality or server.',
+      can_retry: true,
+      technical: e.detail
+    };
+    errBox = `
+      <div style="margin-top:8px;padding:12px 14px;background:var(--surface-2);border-radius:8px;border:1px solid var(--border)">
+        <div style="font-weight:700;font-size:13.5px;color:var(--text);margin-bottom:4px">${esc(err.title || 'Episode Issue')}</div>
+        <div style="font-size:13px;color:var(--text);margin-bottom:8px">${esc(err.what_happened || e.friendly || '')}</div>
+        <div class="safety-badge" style="margin-bottom:8px"><svg class="i sm"><use href="#i-shield"/></svg> ${esc(err.safety || 'Your files are safe.')}</div>
+        <div class="error-action-row" style="margin-top:6px;padding-top:6px">
+          <div class="error-action-text"><svg class="i sm"><use href="#i-info"/></svg> <b>Next step:</b> ${esc(err.action || 'Try retrying or choose another server.')}</div>
+          ${err.can_retry !== false ? `<button class="btn sm primary" data-act="retry" style="margin-left:auto">${icon('rotate', 'sm')}Retry</button>` : ''}
+        </div>
+        ${err.technical ? `
+          <details class="error-diagnostics" style="margin-top:8px">
+            <summary>Technical diagnostics</summary>
+            <pre>${esc(err.technical)}</pre>
+          </details>` : ''}
+      </div>`;
+  }
+
+  return `<div class="eprow ${e.status}"><span class="st">${ic}</span><span class="nm">${label}</span><span class="info">${info}${hasWhy ? ` <button class="why-btn" data-act="why" data-id="${esc(e.id)}">${open ? 'Hide details' : 'How to fix'}</button>` : ''}</span>${playBtn}${errBox}</div>`;
 }
 const srvName = id => srvLabel(id);
 function renderDownloads(force) {
@@ -1153,10 +1449,32 @@ function renderDownloads(force) {
   const okN = c.completed + c.skipped, badN = c.failed + c.attention;
   let ban = '';
   if (running && j.robot_check) ban += `<div class="banner warn">${icon('shield')}<div class="b-txt"><div class="b-title">A robot check needs your help</div><div class="b-body">A browser window has opened. Complete the check there.</div></div></div>`;
-  if (j.error && j.status !== 'completed') ban += `<div class="banner err">${icon('alert')}<div class="b-txt"><div class="b-title">${esc(j.error.friendly || 'Error')}</div><div class="b-body"><span class="mono">${esc(j.error.technical || '')}</span></div></div></div>`;
+  if (j.error && j.status !== 'completed') {
+    const err = j.error;
+    ban += `
+      <div class="error-card">
+        <div class="error-card-head">
+          <svg class="i lg"><use href="#i-alert"/></svg>
+          <div style="flex:1">
+            <div class="error-card-title">${esc(err.title || 'Download Issue')}</div>
+            <div class="error-card-body" style="margin-top:2px">${esc(err.friendly || 'Something interrupted the download.')}</div>
+          </div>
+        </div>
+        <div class="safety-badge"><svg class="i sm"><use href="#i-shield"/></svg> ${esc(err.safety || 'Your files are safe. Any completed episodes have been saved.')}</div>
+        <div class="error-action-row">
+          <div class="error-action-text"><svg class="i sm"><use href="#i-info"/></svg> <b>What you can do:</b> ${esc(err.action || 'Click Retry to try again.')}</div>
+          ${err.can_retry !== false ? `<button class="btn primary sm" data-act="retry"><svg class="i sm"><use href="#i-rotate"/></svg>Retry Download</button>` : ''}
+        </div>
+        ${err.technical ? `
+          <details class="error-diagnostics">
+            <summary>Show technical diagnostics</summary>
+            <pre>${esc(err.technical)}</pre>
+          </details>` : ''}
+      </div>`;
+  }
   if (!running) {
     if (j.status === 'completed') ban += `<div class="banner ok">${icon('circle-check')}<div class="b-txt"><div class="b-title">${j.links_only ? 'Links collected' : (okN === 1 ? 'Your episode is ready' : `All ${okN} episodes are ready`)}</div></div></div>`;
-    if (j.status === 'needs_attention') ban += `<div class="banner warn">${icon('alert')}<div class="b-txt"><div class="b-title">Finished with issues</div><div class="b-body">Some episodes need attention.</div></div></div>`;
+    if (j.status === 'needs_attention') ban += `<div class="banner warn">${icon('alert')}<div class="b-txt"><div class="b-title">Finished with issues</div><div class="b-body">Some episodes need attention. See below for details on how to fix each.</div></div></div>`;
   }
   let cur = '';
   if (running) {
@@ -1194,52 +1512,118 @@ function appendLog(lines) {
 function renderSettings() {
   const st = S.st, pathCtl = key => `<div class="path-ctl"><input class="input sm" data-path="${key}" value="${esc(st[key] || '')}" aria-label="Folder"><button class="btn sm" data-act="browse" data-key="${key}">Browse...</button></div>`;
   const seg = (key, opts) => `<div class="seg" role="radiogroup">${opts.map(([v, l]) => `<button role="radio" aria-checked="${String(st[key]) === String(v)}" data-act="setseg" data-key="${key}" data-v="${esc(v)}">${l}</button>`).join('')}</div>`;
-  $('#setPage').innerHTML = `<header class="page-head"><h1>Settings</h1><p class="muted">Changes are saved automatically and are used for your next downloads.</p></header>
-  <div class="set-group"><h2>General</h2><div class="panel">${row('Appearance', 'Choose a light or dark window.', seg('theme', [['light', 'Light'], ['dark', 'Dark'], ['system', 'Same as Windows']]))}</div></div>
-  <div class="set-group"><h2>Downloads</h2><div class="panel">
-    ${row('WitAnime download folder', 'Where anime episodes are saved by default.', pathCtl('dir'))}
-    ${row('111477 download folder', 'Where series, dramas and movies are saved by default.', pathCtl('dir_idx'))}
-    ${row('WitAnime quality', 'The quality that is selected for new WitAnime downloads.', seg('quality', [['FHD', 'FHD'], ['HD', 'HD'], ['SD', 'SD']]))}
-    ${row('Use a lower quality if needed', 'If an episode does not offer your quality, try the next lower one.', sw('allow_lower'))}
-    ${row('Extract ZIP files automatically', 'WitAnime episodes arrive as ZIP files. Unzip each one right after it finishes.', sw('unzip'))}
-    ${st.unzip ? row('Keep the ZIP file after extracting', 'Uses about double the disk space.', sw('keep_zip'), 'sub') : ''}</div></div>
-  
-  <div class="set-group"><h2>Smart Download Profiles (111477)</h2><div class="panel">
-    ${row('Default profile', 'Determines the automatic release version choice.', seg('profile_name', [['balanced', 'Balanced (1080p)'], ['best', 'Best Quality'], ['smallest', 'Smallest Size']]))}
-    ${row('Preferred resolution', 'Resolution target for downloads.', seg('preferred_resolution', [['1080p', '1080p'], ['2160p', '4K (2160p)'], ['720p', '720p']]))}
-    ${row('Preferred video codec', 'Modern codecs like x265 save disk space.', seg('preferred_codec', [['x265', 'x265 / HEVC'], ['x264', 'x264 / AVC'], ['av1', 'AV1']]))}</div></div>
 
-  <div class="set-group"><h2>Subtitles</h2><div class="panel">
-    ${row('Auto-download subtitles', 'Automatically look for subtitles for completed videos.', sw('sub_auto_download'))}
-    ${row('Preferred languages', 'Comma-separated language codes, e.g. "ar, en".', `<input class="input sm" style="width:200px" data-set="sub_langs_str" value="${esc(Array.isArray(st.sub_langs) ? st.sub_langs.join(', ') : (st.sub_langs || 'ar, en'))}">`)}
-    ${row('Subtitle provider', 'External service for fetching subtitle tracks.', seg('sub_provider', [['opensubtitles', 'OpenSubtitles'], ['subdl', 'Subdl']]))}</div></div>
+  $('#setPage').innerHTML = `
+    <header class="page-head">
+      <h1>Settings</h1>
+      <p class="muted">Changes are saved automatically and applied to your downloads.</p>
+    </header>
 
-  <div class="set-group"><h2>Media Server Integration</h2><div class="panel">
-    ${row('Media server type', 'Notify your home media server after downloads finish.', seg('ms_type', [['none', 'None'], ['plex', 'Plex'], ['jellyfin', 'Jellyfin']]))}
-    ${row('Server URL', 'e.g. http://localhost:32400 (Plex) or http://localhost:8096 (Jellyfin)', `<input class="input sm" style="width:280px" data-set="ms_url" value="${esc(st.ms_url || '')}">`)}
-    ${row('API Token / Key', 'Encrypted securely with Windows DPAPI.', `<div style="display:flex;gap:6px"><input type="password" id="msTokenInput" class="input sm" style="width:200px" placeholder="Paste token..."><button class="btn sm" data-act="mssavetoken">Save Token</button></div>`)}
-    ${row('Connection test', 'Verify connection to your server.', `<button class="btn sm" data-act="mstest">Test Connection</button>`)}
-    ${row('Auto-refresh library', 'Trigger server library scan when a download finishes.', sw('ms_auto_refresh'))}</div></div>
+    <!-- First-Time Setup Wizard Banner -->
+    <div class="panel" style="padding:16px 20px;margin-bottom:20px;display:flex;align-items:center;justify-content:space-between;background:color-mix(in srgb, var(--accent) 8%, var(--surface));border:1px solid color-mix(in srgb, var(--accent) 30%, transparent);border-radius:12px;flex-wrap:wrap;gap:12px">
+      <div>
+        <div style="font-weight:700;font-size:14.5px;color:var(--text)">First-Time Setup Wizard</div>
+        <div class="muted small" style="margin-top:2px">Want to run through the friendly 3-step setup again?</div>
+      </div>
+      <button class="btn primary sm" data-act="runwizard"><svg class="i sm"><use href="#i-rotate"/></svg>Run Setup Wizard</button>
+    </div>
 
-  <div class="set-group"><h2>Download servers (WitAnime)</h2><div class="panel" style="padding-top:14px;padding-bottom:10px">${serversBlock()}</div></div>
-  <div class="set-group"><h2>Browser</h2><div class="panel">
-    ${row('Browser to use', 'Downloads run in a browser window of their own.', browserSelect())}
-    ${row('Keep the browser window visible', 'Normally it works hidden.', sw('show_browser'))}</div></div>
-  <div class="set-group"><h2>File organization (111477)</h2><div class="panel">
-    ${row('Folders', 'How downloaded shows are arranged on your disk.', seg('idx_layout', [['flat', 'One folder per show'], ['plex', 'Season folders (Plex / Jellyfin)']]))}
-    ${row('File names', 'Clean names look like “Show - S01E01.mkv”.', seg('idx_naming', [[(S.meta.naming && S.meta.naming.clean) || '{show} - S{season:02d}E{episode:02d}', 'Clean names'], ['original', 'Original names']]))}
-    ${row('Search category', 'Where to look when you search by name.', `<select class="select sm" style="width:210px" data-set="idx_category" aria-label="Search category">${CATS.map(([v, l]) => `<option value="${v}" ${st.idx_category === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}</div></div>
-  <div class="set-group"><h2>Advanced and troubleshooting</h2><div class="panel">
-    ${row('Detailed log', 'Saves extra debug logs in a “debug” folder.', sw('detailed'))}
-    ${row('Reset all settings', 'Puts every setting back to defaults.', '<button class="btn sm danger" data-act="reset">Reset...</button>')}
-    ${row('Program folder', 'Contains the program files.', '<button class="btn sm" data-act="appdir">Open folder</button>')}</div></div>`;
+    <!-- General Preferences -->
+    <div class="set-group">
+      <h2>General Preferences</h2>
+      <div class="panel">
+        ${row('Appearance', 'Choose light, dark, or follow your Windows theme.', seg('theme', [['light', 'Light'], ['dark', 'Dark'], ['system', 'Same as Windows']]))}
+        ${row('Download folder', 'Where anime episodes are saved on your computer.', pathCtl('dir'))}
+        ${row('Preferred video quality', 'Default resolution for new downloads.', seg('quality', [['FHD', '1080p FHD'], ['HD', '720p HD'], ['SD', '480p SD']]))}
+        ${row('Smart quality fallback', 'If an episode does not offer your quality, automatically use the next best resolution.', sw('allow_lower'))}
+        ${row('Preferred audio language', 'When releases offer multiple audio tracks, prioritize this language.', seg('pref_audio', [['Japanese', '🇯🇵 Japanese'], ['Arabic', '🇸🇦 Arabic'], ['English', '🇬🇧 English'], ['', '🌐 Any']]))}
+        ${row('Extract ZIP archives automatically', 'Unpack episodes automatically upon download completion.', sw('unzip'))}
+      </div>
+    </div>
+
+    <!-- Advanced Settings for Experienced Users -->
+    <details class="adv-settings-box">
+      <summary class="adv-settings-summary">
+        <div style="display:flex;align-items:center;gap:10px">
+          <svg class="i sm"><use href="#i-settings"/></svg>
+          <span>Advanced Settings (For Experienced Users)</span>
+        </div>
+        <span class="muted small" style="font-weight:normal">Servers, Plex, Codecs, Browser &amp; Troubleshooting</span>
+      </summary>
+      <div class="adv-settings-content">
+        <div class="set-group" style="margin-bottom:0">
+          <h3 style="font-size:14px;margin-bottom:8px">111477 Folder &amp; Smart Profiles</h3>
+          <div class="panel">
+            ${row('111477 download folder', 'Where series, dramas and movies are saved.', pathCtl('dir_idx'))}
+            ${row('Default release profile', 'Balances video quality against download file size.', seg('profile_name', [['balanced', 'Balanced (1080p)'], ['best', 'Best Quality (Remux/BluRay)'], ['smallest', 'Smallest Size']]))}
+            ${row('Target resolution', 'Target resolution for 111477 releases.', seg('preferred_resolution', [['1080p', '1080p'], ['2160p', '4K (2160p)'], ['720p', '720p']]))}
+            ${row('Preferred video codec', 'Modern codecs like x265 or AV1 offer smaller file sizes.', seg('preferred_codec', [['x265', 'x265 / HEVC'], ['x264', 'x264 / AVC'], ['av1', 'AV1']]))}
+          </div>
+        </div>
+
+        <div class="set-group" style="margin-bottom:0">
+          <h3 style="font-size:14px;margin-bottom:8px">Subtitles &amp; Additional Providers</h3>
+          <div class="panel">
+            ${row('Auto-download subtitles', 'Automatically look for subtitles for completed videos.', sw('sub_auto_download'))}
+            ${row('Preferred languages', 'Comma-separated language codes, e.g. "ar, en".', `<input class="input sm" style="width:200px" data-set="sub_langs_str" value="${esc(Array.isArray(st.sub_langs) ? st.sub_langs.join(', ') : (st.sub_langs || 'ar, en'))}">`)}
+            ${row('Subtitle provider', 'External service for fetching subtitle tracks.', seg('sub_provider', [['opensubtitles', 'OpenSubtitles'], ['subdl', 'Subdl']]))}
+          </div>
+        </div>
+
+        <div class="set-group" style="margin-bottom:0">
+          <h3 style="font-size:14px;margin-bottom:8px">Media Server Integration</h3>
+          <div class="panel">
+            ${row('Media server type', 'Notify your home media server after downloads finish.', seg('ms_type', [['none', 'None'], ['plex', 'Plex'], ['jellyfin', 'Jellyfin']]))}
+            ${row('Server URL', 'e.g. http://localhost:32400 (Plex) or http://localhost:8096 (Jellyfin)', `<input class="input sm" style="width:280px" data-set="ms_url" value="${esc(st.ms_url || '')}">`)}
+            ${row('API Token / Key', 'Encrypted securely with Windows DPAPI.', `<div style="display:flex;gap:6px"><input type="password" id="msTokenInput" class="input sm" style="width:200px" placeholder="Paste token..."><button class="btn sm" data-act="mssavetoken">Save Token</button></div>`)}
+            ${row('Connection test', 'Verify connection to your server.', `<button class="btn sm" data-act="mstest">Test Connection</button>`)}
+            ${row('Auto-refresh library', 'Trigger server library scan when a download finishes.', sw('ms_auto_refresh'))}
+          </div>
+        </div>
+
+        <div class="set-group" style="margin-bottom:0">
+          <h3 style="font-size:14px;margin-bottom:8px">Download Servers (WitAnime)</h3>
+          <div class="panel" style="padding-top:14px;padding-bottom:10px">${serversBlock()}</div>
+        </div>
+
+        <div class="set-group" style="margin-bottom:0">
+          <h3 style="font-size:14px;margin-bottom:8px">Browser Engine</h3>
+          <div class="panel">
+            ${row('Browser to use', 'Downloads run in an automated browser instance.', browserSelect())}
+            ${row('Keep the browser window visible', 'Normally runs hidden in the background.', sw('show_browser'))}
+          </div>
+        </div>
+
+        <div class="set-group" style="margin-bottom:0">
+          <h3 style="font-size:14px;margin-bottom:8px">File Organization</h3>
+          <div class="panel">
+            ${row('Folder layout', 'Arrangement on disk.', seg('idx_layout', [['flat', 'One folder per show'], ['plex', 'Season folders (Plex / Jellyfin)']]))}
+            ${row('File naming', 'Naming format for episodes.', seg('idx_naming', [[(S.meta.naming && S.meta.naming.clean) || '{show} - S{season:02d}E{episode:02d}', 'Clean names'], ['original', 'Original names']]))}
+            ${row('Keep archive after unzipping', 'Keep original .zip file alongside video (uses 2x space).', sw('keep_zip'))}
+          </div>
+        </div>
+
+        <div class="set-group" style="margin-bottom:0">
+          <h3 style="font-size:14px;margin-bottom:8px">Troubleshooting &amp; Diagnostics</h3>
+          <div class="panel">
+            ${row('Detailed debug logging', 'Saves verbose debug logs for troubleshooting.', sw('detailed'))}
+            ${row('Open program folder', 'Open the folder containing application files.', '<button class="btn sm" data-act="appdir">Open Folder</button>')}
+            ${row('Reset all settings', 'Restores factory defaults and re-enables the setup wizard.', '<button class="btn sm danger" data-act="reset">Reset Settings...</button>')}
+          </div>
+        </div>
+      </div>
+    </details>
+  `;
 }
 
 // ---------------------------------------------------------------------------------------- events
 const actions = {
   nav: el => go(el.dataset.to),
   async source(el) { S.source = el.dataset.source; set({ source: S.source }); renderAll(); checkDest(); },
-  witmode(el) { set({ wit_mode: el.dataset.id }); renderWitChoices(); renderReview(); },
+  witep: (el, e) => toggleWitEp(el.dataset.k, e.shiftKey),
+  witselall: selectAllWit,
+  witclearsel: clearSelWit,
+  applywitspec: applyWitSpec,
   quality(el) { set({ quality: el.dataset.id }); renderWitChoices(); renderReview(); },
   srvmove: el => moveServer(el.dataset.id, +el.dataset.dir),
   layout(el) { set({ idx_layout: el.dataset.id }); renderDestExtra(); renderReview(); },
@@ -1272,6 +1656,14 @@ const actions = {
   async togglebrowser() { const r = await call('toggle_browser'); if (!r.ok) toast(r.error, 'err'); },
   async openfolder() { const r = await call('open_folder', S.job ? S.job.dest : S.st[destKey()]); if (!r.ok) toast(r.error || 'Could not open the folder.', 'err'); },
   retry: retryLast,
+  async playfile(el) {
+    const p = el.dataset.path;
+    if (p) {
+      const r = await call('open_file', p);
+      if (!r.ok) toast(r.error || 'Could not open media file.', 'err');
+    }
+  },
+  runwizard() { openWizard(); },
   why(el) { const id = el.dataset.id; S.openWhy.has(id) ? S.openWhy.delete(id) : S.openWhy.add(id); renderDownloads(true); },
   async copylog() { try { await navigator.clipboard.writeText(S.logText); toast('Copied the technical log.', 'ok'); } catch { const ta = document.createElement('textarea'); ta.value = S.logText; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('Copied the technical log.', 'ok'); } },
   setseg(el) { const k = el.dataset.key; set({ [k]: el.dataset.v }); if (k === 'theme') applyTheme(); renderSettings(); },
@@ -1460,23 +1852,155 @@ document.addEventListener('change', async e => {
   }
 });
 
+// ---------------------------------------------------------------------------------------- first-run wizard
+let wizStep = 1;
+const WIZ_TOTAL_STEPS = 4;
+
+function openWizard() {
+  wizStep = 1;
+  const st = S.st;
+  $('#wizDestPath').value = st.dir || '';
+  checkWizDisk(st.dir || '');
+
+  const q = st.quality || 'FHD';
+  $$('.wiz-option-card').forEach(el => {
+    const isQ = el.dataset.qual === q;
+    el.classList.toggle('active', isQ);
+    const radio = el.querySelector('input');
+    if (radio) radio.checked = isQ;
+  });
+  $('#wizAllowLower').checked = st.allow_lower !== false;
+
+  const aud = st.pref_audio || 'Japanese';
+  $$('.wiz-pill-card').forEach(el => {
+    const isA = el.dataset.audio === aud;
+    el.classList.toggle('active', isA);
+    const radio = el.querySelector('input');
+    if (radio) radio.checked = isA;
+  });
+  const langs = Array.isArray(st.sub_langs) ? st.sub_langs : ['ar', 'en'];
+  $('#wizSubAr').checked = langs.includes('ar');
+  $('#wizSubEn').checked = langs.includes('en');
+  $('#wizSubAuto').checked = !!st.sub_auto;
+
+  updateWizStepView();
+  $('#wizardDlg').showModal();
+}
+
+async function checkWizDisk(path) {
+  const el = $('#wizDiskText');
+  if (!el) return;
+  if (!path) { el.textContent = 'Please select a download folder.'; return; }
+  const v = await call('validate_folder', path);
+  if (v.ok && v.valid) {
+    el.textContent = `${v.free_text || ''} free space available on this drive.`;
+  } else {
+    el.textContent = v.reason || 'Will be created automatically.';
+  }
+}
+
+function updateWizStepView() {
+  for (let i = 1; i <= WIZ_TOTAL_STEPS; i++) {
+    const stepEl = $(`#wizStep${i}`);
+    if (stepEl) stepEl.hidden = (i !== wizStep);
+  }
+  $$('.step-dot').forEach(el => {
+    const s = +el.dataset.step;
+    el.classList.toggle('active', s === wizStep);
+    el.classList.toggle('done', s < wizStep);
+  });
+
+  $('#wizBackBtn').style.display = (wizStep > 1) ? 'inline-flex' : 'none';
+  $('#wizSkipBtn').style.display = (wizStep < WIZ_TOTAL_STEPS) ? 'inline-flex' : 'none';
+
+  if (wizStep === WIZ_TOTAL_STEPS) {
+    $('#wizNextBtn').textContent = 'Finish & Start Exploring';
+    renderWizSummary();
+  } else {
+    $('#wizNextBtn').innerHTML = 'Next &rarr;';
+  }
+}
+
+function renderWizSummary() {
+  const dest = $('#wizDestPath').value.trim() || S.st.dir || '';
+  const qual = ($('input[name="wizQual"]:checked') || {}).value || 'FHD';
+  const audio = ($('input[name="wizAudio"]:checked') || {}).value || 'Japanese';
+  const subs = [];
+  if ($('#wizSubAr').checked) subs.push('Arabic');
+  if ($('#wizSubEn').checked) subs.push('English');
+
+  $('#wizSummaryText').innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <div><b>📁 Download Location:</b> <span class="mono">${esc(dest)}</span></div>
+      <div><b>🎬 Video Quality:</b> ${qual === 'FHD' ? '1080p Full HD' : (qual === 'HD' ? '720p HD' : '480p SD')} (${$('#wizAllowLower').checked ? 'fallback enabled' : 'strict'})</div>
+      <div><b>🎧 Audio Language:</b> ${esc(audio || 'Any / Original')}</div>
+      <div><b>💬 Subtitles:</b> ${subs.length ? subs.join(', ') : 'None'}</div>
+    </div>
+  `;
+}
+
+async function saveWizardPrefs() {
+  const dest = $('#wizDestPath').value.trim() || S.st.dir;
+  const qual = ($('input[name="wizQual"]:checked') || {}).value || 'FHD';
+  const audio = ($('input[name="wizAudio"]:checked') || {}).value || '';
+  const subLangs = [];
+  if ($('#wizSubAr').checked) subLangs.push('ar');
+  if ($('#wizSubEn').checked) subLangs.push('en');
+
+  const prefs = {
+    dir: dest,
+    quality: qual,
+    allow_lower: $('#wizAllowLower').checked,
+    pref_audio: audio,
+    sub_auto: $('#wizSubAuto').checked,
+    sub_langs: subLangs,
+    pref_target_res: qual === 'FHD' ? 1080 : (qual === 'HD' ? 720 : 480)
+  };
+
+  const res = await call('complete_wizard', prefs);
+  if (res.ok && res.settings) {
+    Object.assign(S.st, res.settings);
+    renderAll();
+    checkDest();
+  }
+  $('#wizardDlg').close();
+  toast('Preferences saved! Welcome to WitAnime Downloader.', 'ok');
+}
+
 function bindStatic() {
   $('#witQuery').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); witSearch(); } });
   $('#witQuery').addEventListener('input', () => { if (S.wit.error && S.wit.phase !== 'failed') { S.wit.error = ''; renderWitSearch(); } });
+  $('#witQuery').addEventListener('paste', () => {
+    setTimeout(() => {
+      const val = ($('#witQuery').value || '').trim();
+      if (parseWitUrl(val)) {
+        witSearch();
+      }
+    }, 50);
+  });
   $('#witSearch').addEventListener('click', witSearch);
-  $('#witUrl').addEventListener('input', () => {
-    set({ url: $('#witUrl').value });
-    const c = witCheck(); if (S.wit.anime && (!c.valid || c.slug !== S.wit.anime.slug)) { S.wit.anime = null; renderWitSearch(); }
-    renderWitUrl(); renderWitChoices(); renderDestExtra(); renderReview();
-  });
-  $('#witPaste').addEventListener('click', async () => {
-    let text = ''; const r = await call('paste'); if (r.ok) text = r.text;
-    if (!text) try { text = (await navigator.clipboard.readText()).trim(); } catch { }
-    if (!text) { toast('Nothing to paste. Copy an episode link first.', 'err'); return; }
-    $('#witUrl').value = text; $('#witUrl').dispatchEvent(new Event('input')); $('#witUrl').focus();
-  });
-  $('#witFrom').addEventListener('input', () => { set({ start: $('#witFrom').value }); renderWitRange(); renderReview(); });
-  $('#witTo').addEventListener('input', () => { set({ end: $('#witTo').value }); renderWitRange(); renderReview(); });
+  if ($('#witUrl')) {
+    $('#witUrl').addEventListener('input', () => {
+      set({ url: $('#witUrl').value });
+      const c = witCheck(); if (S.wit.anime && (!c.valid || c.slug !== S.wit.anime.slug)) { S.wit.anime = null; S.wit.eps = []; S.wit.sel = new Set(); renderWitSearch(); }
+      renderWitUrl(); renderWitChoices(); renderDestExtra(); renderReview();
+    });
+  }
+  if ($('#witPaste')) {
+    $('#witPaste').addEventListener('click', async () => {
+      let text = ''; const r = await call('paste'); if (r.ok) text = r.text;
+      if (!text) try { text = (await navigator.clipboard.readText()).trim(); } catch { }
+      if (!text) { toast('Nothing in clipboard to paste.', 'err'); return; }
+      $('#witQuery').value = text;
+      $('#witQuery').dispatchEvent(new Event('input'));
+      $('#witQuery').focus();
+      if (parseWitUrl(text)) {
+        witSearch();
+      }
+    });
+  }
+  if ($('#witFrom')) $('#witFrom').addEventListener('input', () => { set({ start: $('#witFrom').value }); renderReview(); });
+  if ($('#witTo')) $('#witTo').addEventListener('input', () => { set({ end: $('#witTo').value }); renderReview(); });
   $('#witFallback').addEventListener('change', e => { set({ allow_lower: e.target.checked }); renderReview(); });
   $('#destPath').addEventListener('input', e => { set({ [destKey()]: e.target.value }); renderReview(); checkDestSoon(); renderDestExtra(); });
   $('#destBrowse').addEventListener('click', () => browse(destKey()));
@@ -1524,8 +2048,16 @@ function bindStatic() {
   $('#helpBtn').addEventListener('click', () => { $('#aboutInfo').textContent = `WitAnime Media Manager ${S.meta.version || ''} · ${S.meta.app_dir || ''}`; $('#helpDlg').showModal(); });
   $('#helpClose').addEventListener('click', () => $('#helpDlg').close());
   $('#openAppDir').addEventListener('click', actions.appdir);
-  document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'idxSpec') applySpec(); });
-  document.addEventListener('input', e => { if (e.target.id === 'idxSpec') S.idx.spec = e.target.value; });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      if (e.target.id === 'idxSpec') applySpec();
+      else if (e.target.id === 'witSpec') applyWitSpec();
+    }
+  });
+  document.addEventListener('input', e => {
+    if (e.target.id === 'idxSpec') S.idx.spec = e.target.value;
+    else if (e.target.id === 'witSpec') S.wit.spec = e.target.value;
+  });
 
   // Keyboard navigation
   document.addEventListener('keydown', e => {
@@ -1536,6 +2068,61 @@ function bindStatic() {
   });
 
   $('#dlPage').innerHTML = `<div id="dlTop"></div><details class="collapse tech" id="techBox" hidden><summary>${icon('terminal')}<span>Technical details</span><span class="muted small" style="font-weight:400">Activity log</span>${icon('chevron-down', 'chev')}</summary><div class="tools"><button class="btn sm" data-act="copylog">${icon('copy', 'sm')}Copy log</button></div><pre id="logPre" tabindex="0" aria-label="Activity log"></pre></details>`;
+
+  // Wizard Listeners
+  const wizBrowse = $('#wizDestBrowse');
+  if (wizBrowse) {
+    wizBrowse.addEventListener('click', async () => {
+      const cur = $('#wizDestPath').value.trim() || S.st.dir;
+      const r = await call('browse_folder', cur);
+      if (r.ok && r.path) {
+        $('#wizDestPath').value = r.path;
+        checkWizDisk(r.path);
+      }
+    });
+  }
+  const wizPathInp = $('#wizDestPath');
+  if (wizPathInp) {
+    wizPathInp.addEventListener('input', e => checkWizDisk(e.target.value.trim()));
+  }
+  $$('.wiz-option-card').forEach(card => {
+    card.addEventListener('click', () => {
+      $$('.wiz-option-card').forEach(c => c.classList.toggle('active', c === card));
+      const radio = card.querySelector('input');
+      if (radio) radio.checked = true;
+    });
+  });
+  $$('.wiz-pill-card').forEach(card => {
+    card.addEventListener('click', () => {
+      $$('.wiz-pill-card').forEach(c => c.classList.toggle('active', c === card));
+      const radio = card.querySelector('input');
+      if (radio) radio.checked = true;
+    });
+  });
+  const wizNext = $('#wizNextBtn');
+  if (wizNext) {
+    wizNext.addEventListener('click', () => {
+      if (wizStep < WIZ_TOTAL_STEPS) {
+        wizStep++;
+        updateWizStepView();
+      } else {
+        saveWizardPrefs();
+      }
+    });
+  }
+  const wizBack = $('#wizBackBtn');
+  if (wizBack) {
+    wizBack.addEventListener('click', () => {
+      if (wizStep > 1) {
+        wizStep--;
+        updateWizStepView();
+      }
+    });
+  }
+  const wizSkip = $('#wizSkipBtn');
+  if (wizSkip) {
+    wizSkip.addEventListener('click', saveWizardPrefs);
+  }
 }
 
 // ---------------------------------------------------------------------------------------- polling
@@ -1584,10 +2171,15 @@ async function init() {
   if (!r.ok) { document.body.innerHTML = `<div style="padding:40px">${esc(r.error)}</div>`; return; }
   S.st = r.settings || {}; S.meta = r; S.source = S.st.source || 'wit';
   applyTheme(); bindStatic();
-  $('#witQuery').value = S.st.wit_query || ''; $('#witUrl').value = S.st.url || ''; $('#witLinkBox').open = !!(S.st.url && witCheck().valid); $('#witFrom').value = S.st.start || ''; $('#witTo').value = S.st.end || '';
+  $('#witQuery').value = S.st.wit_query || ''; if ($('#witUrl')) $('#witUrl').value = S.st.url || ''; if ($('#witLinkBox')) $('#witLinkBox').open = !!(S.st.url && witCheck().valid); $('#witFrom').value = S.st.start || ''; $('#witTo').value = S.st.end || '';
   $('#idxQuery').value = S.st.idx_query || ''; $('#idxCat').value = S.st.idx_category || 'auto';
   S.st.detailed = !!(S.st.detailed || S.st.idx_detailed);
   renderAll(); checkDest();
+
+  // First-run onboarding wizard
+  if (!S.st.wizard_completed) {
+    setTimeout(openWizard, 300);
+  }
 
   // Load initial Queue & Watchlist
   call('queue_list').then(res => { if (res.ok) { S.queue = res.items || []; updateDot(); } });

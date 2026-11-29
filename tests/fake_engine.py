@@ -67,6 +67,10 @@ if "--download" in args:                       # 111477
 # ---- WitAnime ----
 url = args[0]; start = int(args[args.index("--start") + 1]) if "--start" in args else 1
 end = int(args[args.index("--end") + 1]) if "--end" in args else start + 3
+if "--episodes" in args:
+    eps_list = [int(x) for x in args[args.index("--episodes") + 1].split(",") if x.isdigit()]
+    if eps_list:
+        start, end = eps_list[0], eps_list[-1]
 p(f"Anime: demo-anime | episodes {start}-{end} | quality FHD | servers mediafire, wahmi"); p("Saving to: /x\n")
 if sc == "stdin":                               # wait for a "toggle" command like the real engine
     pass

@@ -1858,11 +1858,34 @@ def detect_last_episode(page, base, start):
 
 
 # ----------------------------------------------------------------------------
+
+def parse_episodes_arg(spec):
+    if not spec:
+        return []
+    eps = set()
+    for part in re.split(r"[\s,]+", str(spec).strip()):
+        if not part:
+            continue
+        m = re.match(r"^(\d+)\s*-\s*(\d+)$", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            lo, hi = min(a, b), max(a, b)
+            for x in range(lo, hi + 1):
+                if x >= 1:
+                    eps.add(x)
+        elif part.isdigit():
+            x = int(part)
+            if x >= 1:
+                eps.add(x)
+    return sorted(eps)
+
+# ----------------------------------------------------------------------------
 def run():
     ap = argparse.ArgumentParser(description="WitAnime batch downloader (Mediafire/Workupload/Gofile/Wahmi)")
     ap.add_argument("url", help="any episode URL, e.g. https://witanime.site/watch/<slug>/1")
     ap.add_argument("--start", type=int, help="first episode (default: the one in the URL)")
     ap.add_argument("--end", type=int, help="last episode (default: auto-detect from the page)")
+    ap.add_argument("--episodes", help="comma-separated list/range of episodes to download (e.g. 1-6, 9, 11)")
     ap.add_argument("--quality", default="FHD", choices=QUALITY_ORDER)
     ap.add_argument("--allow-lower", action="store_true",
                     help="if the chosen quality fails, try the next lower ones (FHD > HD > SD)")
@@ -1977,11 +2000,21 @@ def run():
             except BrowserClosed:
                 ctx, page = start_browser()
                 end = args.end or detect_last_episode(page, base, start)
-            log(f"Anime: {slug} | episodes {start}-{end} | quality {args.quality} | "
+            ep_list = parse_episodes_arg(args.episodes) if getattr(args, "episodes", None) else []
+            try:
+                end = args.end or (ep_list[-1] if ep_list else detect_last_episode(page, base, start))
+            except BrowserClosed:
+                ctx, page = start_browser()
+                end = args.end or (ep_list[-1] if ep_list else detect_last_episode(page, base, start))
+            eps_desc = f"{len(ep_list)} episodes ({','.join(str(e) for e in ep_list)})" if ep_list else f"{start}-{end}"
+            log(f"Anime: {slug} | episodes {eps_desc} | quality {args.quality} | "
                 f"servers {', '.join(args.servers)}")
             log(f"Saving to: {out.resolve()}\n")
 
-            G.pending.extend(Work(ep) for ep in range(start, end + 1))
+            if ep_list:
+                G.pending.extend(Work(ep) for ep in ep_list)
+            else:
+                G.pending.extend(Work(ep) for ep in range(start, end + 1))
             reopens, cur = 0, None
             while G.pending or G.parked:
                 try:

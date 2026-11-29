@@ -111,43 +111,23 @@
         <!-- ---------- WitAnime ---------- -->
         <div id="witPanel">
           <div class="step">
-            <div class="step-head"><span class="step-no">2</span><h2><label for="witQuery">Search WitAnime</label></h2></div>
+            <div class="step-head"><span class="step-no">2</span><h2><label for="witQuery">Search WitAnime or paste a link</label></h2></div>
             <div class="field">
               <div class="input-wrap">
                 <svg class="i lead"><use href="#i-search"/></svg>
-                <input id="witQuery" class="input has-lead" type="text" spellcheck="false" autocomplete="off" maxlength="100" placeholder="Type an anime title, e.g. Solo Leveling" aria-describedby="witSearchFb">
+                <input id="witQuery" class="input has-lead" type="text" spellcheck="false" autocomplete="off" maxlength="500" placeholder="Type an anime title (e.g. Solo Leveling) or paste a link" aria-describedby="witSearchFb">
               </div>
+              <button class="btn" id="witPaste" title="Paste link or text from clipboard"><svg class="i sm"><use href="#i-clipboard"/></svg>Paste</button>
               <button class="btn primary" id="witSearch" style="min-width:104px"><svg class="i sm"><use href="#i-search"/></svg>Search</button>
             </div>
+            <input type="hidden" id="witUrl" value="">
             <div class="feedback info" id="witSearchFb" role="status"></div>
             <div id="witResults" style="margin-top:12px"></div>
             <div id="witSelected" hidden></div>
-            <details class="collapse" id="witLinkBox" style="margin-top:14px">
-              <summary><svg class="i"><use href="#i-link"/></svg><span>Already have an episode link?</span><svg class="i chev"><use href="#i-chevron-down"/></svg></summary>
-              <div class="body" style="padding-top:14px">
-                <div class="field">
-                  <div class="input-wrap">
-                    <svg class="i lead"><use href="#i-link"/></svg>
-                    <input id="witUrl" class="input has-lead has-trail" type="text" spellcheck="false" autocomplete="off" placeholder="https://witanime.site/watch/anime-name/1" aria-describedby="witUrlFb" aria-label="Episode link">
-                    <span class="trail" id="witUrlIcon"></span>
-                  </div>
-                  <button class="btn" id="witPaste"><svg class="i sm"><use href="#i-clipboard"/></svg>Paste</button>
-                </div>
-                <div class="feedback info" id="witUrlFb" role="status"></div>
-                <p class="help">Open the anime on WitAnime in your browser, go to <b>any episode</b>, and copy the address from the address bar.</p>
-              </div>
-            </details>
           </div>
           <div class="step">
-            <div class="step-head"><span class="step-no">3</span><h2>Which episodes?</h2></div>
-            <div class="choice-grid" id="witMode" role="radiogroup" aria-label="Episodes"></div>
-            <div id="witRange" hidden style="margin-top:14px">
-              <div class="field" style="align-items:center;flex-wrap:wrap">
-                <label for="witFrom" class="muted">From episode</label><input id="witFrom" class="input num" type="number" min="1" step="1" inputmode="numeric">
-                <label for="witTo" class="muted" style="margin-left:10px">To episode</label><input id="witTo" class="input num" type="number" min="1" step="1" inputmode="numeric">
-              </div>
-              <div class="feedback" id="witRangeFb" role="status"></div>
-            </div>
+            <div class="step-head"><span class="step-no">3</span><h2>Choose episodes</h2><span class="aside count-badge" id="witCount"></span></div>
+            <div id="witEpisodes"></div>
           </div>
           <div class="step">
             <div class="step-head"><span class="step-no">4</span><h2>Quality</h2></div>
@@ -273,6 +253,157 @@
   <div class="kv"><div id="aboutInfo"></div>
   <div style="margin-top:6px">If something does not open or work: run <b>Repair setup.bat</b>. Send <b>gui_error.log</b> for assistance.</div></div>
   <div class="acts"><button class="btn" id="openAppDir"><svg class="i sm"><use href="#i-folder-open"/></svg>Open program folder</button><button class="btn primary" id="helpClose">Close</button></div>
+</div></dialog>
+
+<!-- First-Run Setup Wizard Dialog -->
+<dialog id="wizardDlg" class="wide wizard-dlg"><div class="dlg wizard-wrap">
+  <div class="wizard-header">
+    <div class="wizard-title-group">
+      <span class="wizard-badge">FIRST-TIME SETUP</span>
+      <h2 id="wizHeading" style="margin-top:6px">Welcome to WitAnime Downloader!</h2>
+      <p class="muted" id="wizSubheading">Let's set your preferences in 3 quick steps. You can change these anytime in Settings.</p>
+    </div>
+    <div class="wizard-steps-indicator" id="wizStepDots">
+      <span class="step-dot active" data-step="1"></span>
+      <span class="step-dot" data-step="2"></span>
+      <span class="step-dot" data-step="3"></span>
+      <span class="step-dot" data-step="4"></span>
+    </div>
+  </div>
+
+  <div class="wizard-body">
+    <!-- STEP 1: Download Folder -->
+    <div class="wiz-step" id="wizStep1">
+      <div class="wiz-card">
+        <div class="wiz-card-head">
+          <svg class="i lg wiz-icon"><use href="#i-folder"/></svg>
+          <div>
+            <h3>Choose your download folder</h3>
+            <p class="muted">Where should downloaded anime and shows be saved on your PC?</p>
+          </div>
+        </div>
+        <div class="field" style="margin-top:14px">
+          <div class="input-wrap">
+            <svg class="i lead"><use href="#i-folder"/></svg>
+            <input id="wizDestPath" class="input has-lead" type="text" spellcheck="false" autocomplete="off" aria-label="Download folder">
+          </div>
+          <button class="btn" id="wizDestBrowse"><svg class="i sm"><use href="#i-folder-open"/></svg>Browse...</button>
+        </div>
+        <div class="wiz-disk-info" id="wizDiskInfo">
+          <svg class="i sm"><use href="#i-info"/></svg>
+          <span id="wizDiskText">Checking available drive space...</span>
+        </div>
+        <p class="help" style="margin-top:10px">The downloader creates organized series folders inside this location.</p>
+      </div>
+    </div>
+
+    <!-- STEP 2: Video Quality -->
+    <div class="wiz-step" id="wizStep2" hidden>
+      <div class="wiz-card">
+        <div class="wiz-card-head">
+          <svg class="i lg wiz-icon"><use href="#i-monitor"/></svg>
+          <div>
+            <h3>Choose your preferred video quality</h3>
+            <p class="muted">Choose the balance between image crispness and download file size.</p>
+          </div>
+        </div>
+        <div class="wiz-quality-options" role="radiogroup">
+          <div class="wiz-option-card active" data-qual="FHD">
+            <input type="radio" name="wizQual" value="FHD" id="wqFHD" checked>
+            <label for="wqFHD" class="wiz-option-content">
+              <div class="wiz-opt-title">1080p Full HD <span class="tag-pill">Recommended</span></div>
+              <div class="wiz-opt-desc">Sharpest picture. Best for laptops, computer monitors, and smart TVs.</div>
+            </label>
+          </div>
+          <div class="wiz-option-card" data-qual="HD">
+            <input type="radio" name="wizQual" value="HD" id="wqHD">
+            <label for="wqHD" class="wiz-option-content">
+              <div class="wiz-opt-title">720p HD</div>
+              <div class="wiz-opt-desc">Great balance between clear video and smaller file size for faster downloads.</div>
+            </label>
+          </div>
+          <div class="wiz-option-card" data-qual="SD">
+            <input type="radio" name="wizQual" value="SD" id="wqSD">
+            <label for="wqSD" class="wiz-option-content">
+              <div class="wiz-opt-title">480p SD</div>
+              <div class="wiz-opt-desc">Smallest file size. Ideal for conserving disk space or slower connections.</div>
+            </label>
+          </div>
+        </div>
+        <div class="panel pad" style="margin-top:14px">
+          <div class="row" style="padding:0;border:0">
+            <div class="txt">
+              <div class="lbl">Smart quality fallback</div>
+              <div class="desc">If an episode is missing your preferred quality, automatically try the next best one instead of failing.</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="wizAllowLower" checked><span class="track"></span></label>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- STEP 3: Audio & Subtitles -->
+    <div class="wiz-step" id="wizStep3" hidden>
+      <div class="wiz-card">
+        <div class="wiz-card-head">
+          <svg class="i lg wiz-icon"><use href="#i-globe"/></svg>
+          <div>
+            <h3>Preferred audio &amp; subtitle language</h3>
+            <p class="muted">Set your listening and reading preferences when shows offer multiple options.</p>
+          </div>
+        </div>
+        <div style="margin-top:14px">
+          <label class="field-lbl">Preferred Audio Language</label>
+          <div class="wiz-audio-grid" role="radiogroup">
+            <div class="wiz-pill-card active" data-audio="Japanese">
+              <input type="radio" name="wizAudio" value="Japanese" id="waJp" checked>
+              <label for="waJp">🇯🇵 Japanese (Original Anime)</label>
+            </div>
+            <div class="wiz-pill-card" data-audio="Arabic">
+              <input type="radio" name="wizAudio" value="Arabic" id="waAr">
+              <label for="waAr">🇸🇦 Arabic Dubbed</label>
+            </div>
+            <div class="wiz-pill-card" data-audio="English">
+              <input type="radio" name="wizAudio" value="English" id="waEn">
+              <label for="waEn">🇬🇧 English Dubbed</label>
+            </div>
+            <div class="wiz-pill-card" data-audio="">
+              <input type="radio" name="wizAudio" value="" id="waAny">
+              <label for="waAny">🌐 Any / Original</label>
+            </div>
+          </div>
+        </div>
+        <div style="margin-top:16px">
+          <label class="field-lbl">Subtitles</label>
+          <div class="panel pad" style="margin-top:6px">
+            <p class="muted small" style="margin-bottom:8px">WitAnime episodes always include Arabic subtitles built-in. For additional shows, choose subtitle preferences:</p>
+            <div style="display:flex;gap:18px;flex-wrap:wrap">
+              <label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="wizSubAr" checked> <span>Arabic (العربية)</span></label>
+              <label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="wizSubEn" checked> <span>English</span></label>
+              <label style="display:flex;gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="wizSubAuto"> <span>Auto-download subtitle files</span></label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- STEP 4: Ready to Start! -->
+    <div class="wiz-step" id="wizStep4" hidden>
+      <div class="wiz-card" style="text-align:center;padding:18px 12px">
+        <div class="wiz-finish-ico"><svg class="i lg" style="width:48px;height:48px;color:var(--ok)"><use href="#i-circle-check"/></svg></div>
+        <h3 style="font-size:20px;margin:12px 0 6px">Setup Complete!</h3>
+        <p class="muted" style="max-width:440px;margin:0 auto 16px">WitAnime Downloader is ready with your chosen settings. You can jump right in and search for any anime or movie.</p>
+        <div class="panel pad wiz-summary-panel" id="wizSummaryText" style="text-align:left;max-width:440px;margin:0 auto"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="wizard-footer">
+    <button class="btn" id="wizSkipBtn">Skip to defaults</button>
+    <div class="spacer"></div>
+    <button class="btn" id="wizBackBtn" style="display:none">Back</button>
+    <button class="btn primary" id="wizNextBtn">Next &rarr;</button>
+  </div>
 </div></dialog>
 
 <div id="toasts" aria-live="polite"></div>
