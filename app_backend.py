@@ -10,6 +10,7 @@ window, this module starts them as separate processes and reads what they print.
 """
 import codecs
 import json
+import logging
 import os
 import queue
 import re
@@ -33,9 +34,11 @@ from profiles import UserPreferences, select_best_version
 from queue_manager import QueueManager
 from watchlist_manager import WatchlistManager
 from library_manager import LibraryManager
-from subtitle_manager import SubtitleManager, inspect_embedded_subtitles
+from subtitle_manager import (SubtitleManager, inspect_embedded_subtitles, normalize_lang,
+                              parse_lang_from_filename)
 from mediaserver_client import MediaServerClient
-from unified_search import UnifiedSearch
+
+logger = logging.getLogger("app_backend")
 
 
 APP_VERSION = "2.0"
@@ -62,6 +65,7 @@ CATEGORY_LABELS = {"tvs": "TV series", "kdrama": "Korean drama", "asiandrama": "
 DEFAULTS = {
     "source": "wit", "theme": "light",
     "wizard_completed": False,
+    "batch_size": 7,
     # WitAnime
     "wit_query": "", "url": "", "wit_mode": "onward", "start": "", "end": "", "quality": "FHD", "allow_lower": False,
     "server_checks": {k: (k not in ("mp4upload", "hexload")) for k in DEFAULT_PRIORITY},
@@ -471,6 +475,43 @@ def find_episode_file(dest_dir, ep_id, title=""):
     return None
 
 
+def _episode_keys_from_filename(stem, source, folder_season=None):
+    """Map an on-disk filename to every covered episode key.
+
+    Prefer the same parser used by 111477's indexer, with the containing Season
+    folder as context for original names such as "Episode 04.mkv". The fallback
+    regexes preserve compatibility with older WitAnime naming conventions.
+    """
+    keys = set()
+    name = str(stem or "")
+    parsed = ic.parse_name(name, folder_season=folder_season)
+    if parsed.episode is not None:
+        season = parsed.season if parsed.season is not None else folder_season
+        season = int(season) if season is not None else 1
+        end = parsed.episode_end if parsed.episode_end is not None else parsed.episode
+        for ep_num in range(int(parsed.episode), int(end) + 1):
+            ep = str(ep_num)
+            if source == "wit":
+                keys.add(ep)
+            else:
+                keys.add(f"{season}:{ep}")
+                keys.add(ep)
+        return keys
+
+    m = re.search(r"(?:^|[^\w])(?:e|ep|episode)[ ._-]*(\d{1,4})(?!\d)", name, re.I)
+    if not m:
+        m = re.search(r"[-_ ](\d{1,4})$", name)
+    if m:
+        ep_num = int(m.group(1))
+        if source == "wit":
+            keys.add(str(ep_num))
+        else:
+            season = int(folder_season) if folder_season is not None else 1
+            keys.add(f"{season}:{ep_num}")
+            keys.add(str(ep_num))
+    return keys
+
+
 class JobTracker:
     """Feed it the engine's output line by line; ask it for a JSON-friendly snapshot."""
 
@@ -839,7 +880,6 @@ class Api:
         self.watchlist_mgr = WatchlistManager(queue_mgr=self.queue_mgr)
         self.watchlist_mgr.start_auto_checker()
         self.library_mgr = LibraryManager()
-        self.unified_search_service = UnifiedSearch()
 
     # ------------------------------------------------------------------------------------------ app
     def _guard(fn):
@@ -901,6 +941,15 @@ class Api:
             patch["quality"] = p["quality"]
         if "allow_lower" in p:
             patch["allow_lower"] = bool(p["allow_lower"])
+        if "idx_layout" in p and p["idx_layout"]:
+            patch["idx_layout"] = p["idx_layout"]
+        if "idx_naming" in p and p["idx_naming"]:
+            patch["idx_naming"] = p["idx_naming"]
+        if "batch_size" in p:
+            try:
+                patch["batch_size"] = int(p["batch_size"])
+            except (ValueError, TypeError):
+                pass
         if "pref_audio" in p:
             patch["pref_audio"] = str(p["pref_audio"]).strip()
         if "sub_auto" in p:
@@ -913,7 +962,8 @@ class Api:
             except (ValueError, TypeError):
                 pass
         st = self.settings.update(patch)
-        return {"ok": True, "settings": st, "saved": not self.settings.save_error}
+        return {"ok": True, "settings": st, "saved": not self.settings.save_error,
+                "save_error": self.settings.save_error}
 
     @_guard
     def reset_wizard(self):
@@ -1102,6 +1152,8 @@ class Api:
         shown = " ".join(str(o.get("title") or "").split())[:200] or pretty_title(slug)     # real title from the search
         tr = JobTracker("wit", shown, o.get("quality", "FHD"), out_dir, links_only=bool(o.get("links_only")),
                         subtitle=f"WitAnime - {rng}")
+        tr.slug = slug
+        tr.episodes_list = episodes or []
         return self._launch_job(tr, cmd)
 
     # ------------------------------------------------------------------------- WitAnime search
@@ -1164,6 +1216,12 @@ class Api:
         def on_exit(code, killed):
             tracker.finish(code, stopped=killed)
             self.job_proc = None
+            if code == 0 and not killed:
+                try:
+                    self._record_tracker_history(tracker)
+                    self._download_subtitles_for_tracker(tracker)
+                except Exception as ex:
+                    logger.warning(f"Post-job completion hook error: {ex}")
 
         try:
             self.job = tracker
@@ -1196,24 +1254,228 @@ class Api:
         self.job = None
         return {"ok": True}
 
-    def _on_download_complete(self, item):
+
+    def _record_tracker_history(self, tracker):
+        if not tracker or not tracker.source:
+            return
+        if tracker.source == "wit":
+            slug = getattr(tracker, "slug", "") or tracker.title
+            eps = getattr(tracker, "episodes_list", [])
+            if eps:
+                for ep in eps:
+                    db.record_download("wit", slug, tracker.title, 1, int(ep), str(ep), str(tracker.dest))
+            elif tracker.order:
+                for ep_id in tracker.order:
+                    m = re.search(r"\d+", str(ep_id))
+                    ep = int(m.group(0)) if m else 1
+                    db.record_download("wit", slug, tracker.title, 1, ep, str(ep), str(tracker.dest))
+        elif tracker.source == "idx":
+            show_id = tracker.title
+            items = getattr(tracker, "items_list", None)
+            if items:
+                for it in items:
+                    s = it.get("season") if it.get("season") is not None else 1
+                    ep = it.get("episode") if it.get("episode") is not None else 1
+                    key = f"{s}:{ep}"
+                    db.record_download("idx", show_id, tracker.title, s, ep, key, str(tracker.dest), it.get("episode_end"))
+            elif tracker.order:
+                for tag in tracker.order:
+                    m = re.search(r"S(\d+)E(\d+)", str(tag), re.I)
+                    if m:
+                        s, ep = int(m.group(1)), int(m.group(2))
+                        db.record_download("idx", show_id, tracker.title, s, ep, f"{s}:{ep}", str(tracker.dest))
+
+    @staticmethod
+    def _season_for_video(video_path, root):
+        """Return the season encoded in a containing Season folder, if present."""
+        root = Path(root).resolve()
+        for parent in (Path(video_path).parent, *Path(video_path).parent.parents):
+            if parent.resolve() == root.parent:
+                break
+            season = ic.season_number(parent.name)
+            if season is not None:
+                return season
+            if parent.resolve() == root:
+                break
+        return None
+
+    def _download_selected_subtitles(self, show_title, dest, languages, native_subtitles=None, plan=None):
+        """Copy matching 111477 sidecars first, then use the configured provider as fallback.
+
+        Native files are matched by season/episode and selected language; no sidecar is
+        attached to an episode merely because it happens to be the only file in the folder.
+        Existing language sidecars are always preserved.
+        """
+        langs = list(dict.fromkeys(normalize_lang(str(x)) for x in (languages or []) if str(x).strip()))
+        if not langs or not dest:
+            return
+        root = Path(dest).expanduser()
+        if not root.is_dir():
+            return
+
         st = self.settings.snapshot()
-        # 1. Subtitles auto-download
-        if st.get("sub_auto") and item.get("dest_dir"):
+        sm = SubtitleManager(
+            api_key=security.unprotect(st.get("sub_api_key_enc", "")),
+            provider=st.get("sub_provider", "opensubtitles")
+        )
+        native_subtitles = list(native_subtitles or [])
+        video_exts = {".mkv", ".mp4", ".avi", ".webm", ".m4v", ".ts"}
+        subtitle_exts = {"srt", "ass", "ssa", "sub", "vtt"}
+
+        # Use the selected plan as the source of truth for original filenames that
+        # do not contain SxxExx markers (for example "Episode 04.mkv").
+        planned_episodes = {}
+        if isinstance(plan, dict):
+            template = plan.get("template", "original")
+            layout = plan.get("layout", "flat")
+            plan_show = plan.get("show") or show_title
+            for item in plan.get("items", []):
+                try:
+                    season_num = int(item.get("season") if item.get("season") is not None else 1)
+                    episode_num = int(item.get("episode"))
+                    attrs = ic.Attrs(**(item.get("attrs") or {}))
+                    variant = ic.Variant(
+                        name=item.get("name", ""), url=item.get("url", ""),
+                        size=item.get("size", 0), season=season_num, episode=episode_num,
+                        episode_end=item.get("episode_end"), attrs=attrs, title=item.get("title", "")
+                    )
+                    subdirs = ic.save_subdir(plan_show, season_num, layout)[1:]
+                    expected = root.joinpath(*subdirs, ic.target_name(variant, plan_show, template)).resolve()
+                    planned_episodes[expected] = (season_num, episode_num, item.get("episode_end") or episode_num)
+                except (TypeError, ValueError, KeyError):
+                    continue
+
+        for video in sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in video_exts):
+            planned = planned_episodes.get(video.resolve())
+            if planned:
+                season, episode, episode_end = planned
+            else:
+                folder_season = self._season_for_video(video, root)
+                parsed_video = ic.parse_name(video.name, folder_season=folder_season)
+                season = parsed_video.season if parsed_video.season is not None else folder_season
+                episode = parsed_video.episode
+                episode_end = parsed_video.episode_end or episode
+            if episode is None or season is None:
+                logger.debug("Skipping subtitle lookup for unnumbered video: %s", video.name)
+                continue
+
+            # Protect subtitles already beside the video, regardless of their format.
+            satisfied = set()
+            for lang in langs:
+                if any(video.parent.glob(f"{video.stem}.{lang}.*")):
+                    satisfied.add(lang)
+
+            for sub in native_subtitles:
+                lang = sub.get("language") or parse_lang_from_filename(sub.get("name", ""))
+                if not lang:
+                    continue
+                lang = normalize_lang(str(lang))
+                if lang not in langs or lang in satisfied:
+                    continue
+
+                sub_season = sub.get("season")
+                sub_episode = sub.get("episode")
+                parsed_sub = ic.parse_name(sub.get("name", ""), folder_season=season)
+                if sub_episode is None:
+                    sub_episode = parsed_sub.episode
+                if sub_season is None:
+                    sub_season = parsed_sub.season
+                try:
+                    sub_season = int(sub_season) if sub_season is not None else season
+                    sub_episode = int(sub_episode) if sub_episode is not None else None
+                except (TypeError, ValueError):
+                    continue
+                if sub_season != season or sub_episode is None or not (episode <= sub_episode <= episode_end):
+                    continue
+
+                url = str(sub.get("url") or "").strip()
+                if not re.match(r"^https?://", url, re.I):
+                    continue
+                ext = str(sub.get("format") or Path(sub.get("name", "")).suffix.lstrip("."))
+                ext = ext.lstrip(".").lower()
+                if ext not in subtitle_exts:
+                    continue
+                target = video.with_name(f"{video.stem}.{lang}.{ext}")
+                if target.exists():
+                    satisfied.add(lang)
+                    continue
+                try:
+                    response = sm.session.get(url, timeout=15)
+                    content = getattr(response, "content", b"")
+                    if getattr(response, "status_code", 0) != 200 or not content:
+                        logger.warning("Native subtitle request failed for %s (%s)", sub.get("name", "subtitle"),
+                                       getattr(response, "status_code", "no response"))
+                        continue
+                    target.write_bytes(content)
+                    satisfied.add(lang)
+                except Exception as ex:
+                    logger.warning("Could not save native subtitle %s: %s", sub.get("name", "subtitle"), ex)
+
+            # Only query the external provider for requested languages not already supplied.
+            missing = [lang for lang in langs if lang not in satisfied]
+            if missing and sm.api_key:
+                try:
+                    sm.download_subtitle_for_video(str(video), show_title, season=season,
+                                                   episode=episode, languages=missing)
+                except Exception as ex:
+                    logger.warning("Failed external subtitle lookup for %s: %s", video, ex)
+
+    def _download_subtitles_for_tracker(self, tracker):
+        if getattr(tracker, "source", None) != "idx":
+            return  # WitAnime episodes already carry their built-in subtitles.
+        self._download_selected_subtitles(
+            tracker.title, tracker.dest, getattr(tracker, "sub_langs", []),
+            getattr(tracker, "native_subtitles", []), getattr(tracker, "subtitle_plan", None)
+        )
+
+    def _record_queue_item_history(self, item):
+        if not item:
+            return
+        source = item.get("source", "wit")
+        title = item.get("title", "")
+        dest = item.get("dest_dir", "")
+        payload = {}
+        try:
+            payload = json.loads(item.get("payload_json", "{}"))
+        except Exception:
+            pass
+        if source == "wit":
+            slug = payload.get("slug") or title
+            eps = payload.get("episodes", [])
+            for ep in eps:
+                db.record_download("wit", slug, title, 1, int(ep), str(ep), str(dest))
+        elif source == "idx":
+            plan = payload.get("plan") if isinstance(payload.get("plan"), dict) else payload
+            items = plan.get("items", [])
+            for it in items:
+                s = it.get("season") if it.get("season") is not None else 1
+                ep = it.get("episode") if it.get("episode") is not None else 1
+                key = f"{s}:{ep}"
+                db.record_download("idx", title, title, s, ep, key, str(dest), it.get("episode_end"))
+
+    def _on_download_complete(self, item):
+        try:
+            self._record_queue_item_history(item)
+        except Exception:
+            pass
+        st = self.settings.snapshot()
+        # 1. Add explicitly selected 111477 subtitles after queued downloads complete.
+        # Older queue items may not have per-job language selections, so retain the
+        # global auto-download preference as a backwards-compatible fallback.
+        if item.get("source") == "idx" and item.get("dest_dir"):
             try:
-                dest = Path(item["dest_dir"])
-                sm = SubtitleManager(
-                    api_key=security.unprotect(st.get("sub_api_key_enc", "")),
-                    provider=st.get("sub_provider", "opensubtitles")
-                )
-                for f in dest.glob("*.*"):
-                    if f.suffix.lower() in (".mkv", ".mp4"):
-                        sm.download_subtitle_for_video(
-                            str(f), item["title"],
-                            languages=st.get("sub_langs", ["en", "ar"])
-                        )
+                payload = json.loads(item.get("payload_json", "{}"))
+                languages = payload.get("sub_langs")
+                if languages is None and st.get("sub_auto"):
+                    languages = st.get("sub_langs", ["en", "ar"])
+                if languages:
+                    self._download_selected_subtitles(
+                        item.get("title", ""), item["dest_dir"], languages,
+                        payload.get("native_subtitles", []),
+                        payload.get("plan") if isinstance(payload.get("plan"), dict) else None
+                    )
             except Exception as e:
-                pass
+                logger.warning("Queued subtitle post-processing failed: %s", e)
 
         # 2. Media server auto-refresh
         if st.get("ms_auto_refresh") and st.get("ms_url"):
@@ -1432,6 +1694,20 @@ class Api:
         except tmdb_client.TmdbError as e:
             return {"ok": False, "error": str(e), "code": e.code}
         return {"ok": True, "query": q, **r}
+
+    @_guard
+    def tmdb_related(self, media_type, tmdb_id, collection_id=None):
+        """Fetch TMDB movie collection parts or TV/movie recommendations."""
+        try:
+            if collection_id and media_type == "movie":
+                return {"ok": True, "kind": "collection", **tmdb_client.collection(collection_id)}
+            return {"ok": True, "kind": "recommendations", "items": tmdb_client.recommendations(media_type, tmdb_id)}
+        except tmdb_client.TmdbError as e:
+            return {"ok": False, "error": str(e), "code": e.code}
+
+    @_guard
+    def download_history_all(self, limit=500):
+        return {"ok": True, "items": db.get_all_download_history(limit)}
 
     @_guard
     def tmdb_image(self, url):
@@ -1721,6 +1997,10 @@ class Api:
         qlabel = " ".join(x for x in (f"{a.resolution}p" if a.resolution else "", a.source, a.codec) if x)
         tr = JobTracker("idx", plan["show"], qlabel, dest, eps, links_only,
                         subtitle="111477 - " + ("1 file" if len(items) == 1 else f"{len(items)} files"))
+        tr.items_list = items
+        tr.sub_langs = o.get("sub_langs", [])
+        tr.native_subtitles = list(data.get("subtitles") or [])
+        tr.subtitle_plan = plan
         return self._launch_job(tr, cmd)
 
 
@@ -1862,7 +2142,7 @@ class Api:
             "quality_label": qlabel,
             "dest_dir": dest,
             "priority": int(o.get("priority", 0)),
-            "payload": {"plan": plan, **o}
+            "payload": {**o, "plan": plan, "native_subtitles": list(data.get("subtitles") or [])}
         })
         return {"ok": True, "id": item_id}
 
@@ -2027,11 +2307,102 @@ class Api:
         return self.save_settings(patch)
 
     # -------------------------------------------------------------------------
-    # UNIFIED SEARCH
+    # SUBTITLE DISCOVERY & DOWNLOAD HISTORY
     # -------------------------------------------------------------------------
     @_guard
-    def unified_search(self, query, category="all"):
-        return self.unified_search_service.search(query, category)
+    def subtitles_discover(self, show_title, season=1, episodes=None, source="idx"):
+        """
+        Subtitle discovery for shows:
+        - WitAnime: returns built-in Arabic subtitles info, no external prompt.
+        - 111477: checks native index files and configured external subtitle providers.
+        """
+        if source == "wit":
+            return {
+                "ok": True,
+                "source": "wit",
+                "found": True,
+                "languages": [{
+                    "code": "ar",
+                    "name": "Arabic",
+                    "coverage_text": "Built-in with video",
+                    "all_covered": True,
+                    "source": "witanime"
+                }],
+                "message": "WitAnime episodes include built-in Arabic subtitles."
+            }
+
+        st = self.settings.snapshot()
+        sm = SubtitleManager(
+            api_key=security.unprotect(st.get("sub_api_key_enc", "")),
+            provider=st.get("sub_provider", "opensubtitles")
+        )
+        native_subs = self.idx.get("data", {}).get("subtitles", [])
+        sc = int(season) if season not in (None, "", "all") else 1
+        eps_list = [int(x) for x in episodes] if episodes else None
+        return sm.discover_subtitles(show_title, season=sc, episodes=eps_list, native_subtitles=native_subs)
+
+    @_guard
+    def get_show_history(self, source, show_id, dest_dir=None):
+        """
+        Check download history and on-disk files for a show.
+        Distinguishes between:
+          1. on_disk: currently present on disk
+          2. downloaded: in history database (previously downloaded, e.g. watched and deleted)
+          3. unseen: never downloaded
+        """
+        st = self.settings.snapshot()
+        hist = db.get_download_history(source, show_id)
+        downloaded_map = {h["episode_key"]: h for h in hist}
+
+        on_disk_keys = set()
+        # Look in dest_dir or default directory
+        target_dir = None
+        if dest_dir:
+            target_dir = Path(dest_dir)
+        else:
+            base_dir = Path(st.get("dir_idx" if source == "idx" else "dir", ""))
+            candidate = base_dir / show_id
+            if candidate.exists():
+                target_dir = candidate
+            else:
+                target_dir = base_dir
+
+        if target_dir and target_dir.exists():
+            try:
+                for f in target_dir.rglob("*.*"):
+                    if f.suffix.lower() in (".mkv", ".mp4", ".avi", ".webm"):
+                        folder_season = self._season_for_video(f, target_dir)
+                        on_disk_keys.update(_episode_keys_from_filename(f.stem, source, folder_season))
+            except Exception as ex:
+                logger.debug("Error checking disk files: %s", ex)
+
+        downloaded_keys = set(downloaded_map.keys())
+        if source == "idx":
+            for entry in hist:
+                try:
+                    season = int(entry.get("season") if entry.get("season") is not None else 1)
+                    first = int(entry.get("episode"))
+                    last = int(entry.get("episode_end") or first)
+                except (TypeError, ValueError):
+                    continue
+                for ep in range(first, last + 1):
+                    downloaded_keys.add(f"{season}:{ep}")
+        keys = sorted(downloaded_keys)
+        return {
+            "ok": True,
+            "source": source,
+            "show_id": show_id,
+            "downloaded_keys": keys,
+            "history_keys": keys,
+            "on_disk_keys": list(on_disk_keys),
+            "history": hist,
+            "batch_size": int(st.get("batch_size", 7))
+        }
+
+    @_guard
+    def clear_show_history(self, source, show_id):
+        ok = db.clear_download_history(source, show_id)
+        return {"ok": ok}
 
     # -------------------------------------------------------------------------
     # NOTIFICATIONS

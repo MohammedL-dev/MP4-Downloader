@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
 
@@ -32,11 +33,51 @@ LANG_MAP = {
     "es": "es", "spa": "es", "spanish": "es",
     "de": "de", "deu": "de", "ger": "de", "german": "de",
     "it": "it", "ita": "it", "italian": "it",
+    "pt": "pt", "por": "pt", "portuguese": "pt",
+    "ru": "ru", "rus": "ru", "russian": "ru",
+    "zh": "zh", "chi": "zh", "zho": "zh", "chinese": "zh",
+    "ko": "ko", "kor": "ko", "korean": "ko",
+    "tr": "tr", "tur": "tr", "turkish": "tr",
+    "id": "id", "ind": "id", "indonesian": "id",
+}
+
+LANG_NAMES = {
+    "en": "English",
+    "ar": "Arabic",
+    "fr": "French",
+    "es": "Spanish",
+    "ja": "Japanese",
+    "de": "German",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "ru": "Russian",
+    "zh": "Chinese",
+    "ko": "Korean",
+    "tr": "Turkish",
+    "id": "Indonesian",
 }
 
 
 def normalize_lang(code: str) -> str:
     return LANG_MAP.get(code.strip().lower(), code.strip().lower()[:2])
+
+
+def lang_display_name(code: str) -> str:
+    c = normalize_lang(code)
+    return LANG_NAMES.get(c, c.upper())
+
+
+def parse_lang_from_filename(filename: str) -> Optional[str]:
+    """Extract language code from subtitle filename like Show.S01E01.en.srt or [Arabic].ass."""
+    f = filename.lower()
+    # Check common extension tags: .en.srt, .ara.ass, .eng.srt
+    m = re.search(r"[\._\-\[\(]([a-z]{2,8})[\._\-\]\)]\.(?:srt|ass|ssa|sub|vtt)$", f)
+    if m and m.group(1) in LANG_MAP:
+        return normalize_lang(m.group(1))
+    for name, code in LANG_MAP.items():
+        if f".{name}." in f or f"-{name}." in f or f"_{name}." in f or f"[{name}]" in f:
+            return code
+    return None
 
 
 def inspect_embedded_subtitles(video_path: str) -> List[Dict[str, Any]]:
@@ -88,6 +129,8 @@ def build_subtitle_path(video_path: str, lang_code: str, ext: str = "srt") -> Pa
 
 
 class SubtitleManager:
+    _discovery_cache = {}
+
     def __init__(self, api_key: str = "", provider: str = "opensubtitles"):
         self.api_key = api_key
         self.provider = provider
@@ -96,12 +139,141 @@ class SubtitleManager:
             "User-Agent": "WitAnimeDownloader v2.0",
         })
 
+    def discover_subtitles(
+        self,
+        show_title: str,
+        season: int = 1,
+        episodes: Optional[List[int]] = None,
+        native_subtitles: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, Any]:
+        """
+        Discover subtitles for a show and season across native index files and configured external providers.
+        Reports exact coverage for requested episodes. Cached for performance.
+        """
+        target_eps = sorted(set(episodes)) if episodes else [1]
+        tot = len(target_eps)
+        clean_title = (show_title or "").strip()
+        native_signature = tuple(sorted(
+            (str(item.get("season")), str(item.get("episode")),
+             str(item.get("language") or parse_lang_from_filename(item.get("name", "")) or ""),
+             str(item.get("name", "")), str(item.get("url", "")))
+            for item in (native_subtitles or [])
+        ))
+        cache_key = (self.provider, clean_title.lower(), season, tuple(target_eps), native_signature)
+
+        if cache_key in self._discovery_cache:
+            return self._discovery_cache[cache_key]
+
+        by_lang: Dict[str, Dict[str, Any]] = {}
+
+        # 1. Inspect native subtitle files from the folder listing
+        if native_subtitles:
+            for sub in native_subtitles:
+                s_num = sub.get("season")
+                if s_num is not None and season is not None and s_num != season:
+                    continue
+                lang = sub.get("language") or parse_lang_from_filename(sub.get("name", ""))
+                if not lang:
+                    continue
+                norm_lang = normalize_lang(lang)
+                ep = sub.get("episode")
+                if norm_lang not in by_lang:
+                    by_lang[norm_lang] = {
+                        "code": norm_lang,
+                        "name": lang_display_name(norm_lang),
+                        "episodes": set(),
+                        "items": [],
+                        "source": "native"
+                    }
+                if ep is not None:
+                    by_lang[norm_lang]["episodes"].add(ep)
+                by_lang[norm_lang]["items"].append(sub)
+
+        # 2. Query the external provider for each requested episode. Looking only
+        # at the first episode can miss a language that starts later in the season,
+        # and would under-report coverage. Keep requests bounded and independent.
+        if self.api_key and clean_title:
+            supported_languages = ["en", "ar", "fr", "es", "ja", "de", "it"]
+
+            def _search_episode(ep):
+                try:
+                    # A session per worker avoids sharing mutable requests.Session
+                    # state between concurrent requests.
+                    with requests.Session() as session:
+                        session.headers.update(self.session.headers)
+                        found = self.search_external_subtitles(
+                            clean_title, season=season, episode=ep,
+                            languages=supported_languages, session=session
+                        )
+                    return ep, found
+                except Exception as e:
+                    logger.warning("External subtitle discovery failed for episode %s: %s", ep, e)
+                    return ep, []
+
+            try:
+                with ThreadPoolExecutor(max_workers=min(4, len(target_eps))) as pool:
+                    for ep, ep_subs in pool.map(_search_episode, target_eps):
+                        for item in ep_subs:
+                            lang = normalize_lang(item.get("language", "en"))
+                            if lang not in by_lang:
+                                by_lang[lang] = {
+                                    "code": lang,
+                                    "name": lang_display_name(lang),
+                                    "episodes": set(),
+                                    "items": [],
+                                    "source": "external"
+                                }
+                            by_lang[lang]["episodes"].add(ep)
+                            by_lang[lang]["items"].append(item)
+            except Exception as e:
+                logger.warning("External subtitle discovery failed: %s", e)
+
+        # 3. Format languages with accurate coverage statistics
+        languages_out = []
+        for code, info in sorted(by_lang.items(), key=lambda x: (-len(x[1]["episodes"]), x[1]["name"])):
+            covered_eps = info["episodes"].intersection(set(target_eps)) if target_eps else info["episodes"]
+            # If native/all-season sub or covered
+            count = len(covered_eps) if target_eps else len(info["episodes"])
+            if count == 0 and info["items"]:
+                count = tot  # Pack / whole show subtitle
+
+            all_covered = (count >= tot and tot > 0)
+            if tot <= 1 or count >= tot:
+                cov_text = f"Available for all {tot} selected episodes" if tot > 1 else "Available"
+            else:
+                cov_text = f"Available for {count} of {tot} selected episodes"
+
+            languages_out.append({
+                "code": code,
+                "name": info["name"],
+                "count": count,
+                "total": tot,
+                "coverage_text": cov_text,
+                "all_covered": all_covered,
+                "source": info["source"]
+            })
+
+        res = {
+            "ok": True,
+            "found": len(languages_out) > 0,
+            "show": clean_title,
+            "season": season,
+            "total_episodes": tot,
+            "languages": languages_out,
+            "has_api_key": bool(self.api_key)
+        }
+
+        # Cache valid result
+        self._discovery_cache[cache_key] = res
+        return res
+
     def search_external_subtitles(
         self,
         show_title: str,
         season: int = 1,
         episode: int = 1,
-        languages: Optional[List[str]] = None
+        languages: Optional[List[str]] = None,
+        session=None
     ) -> List[Dict[str, Any]]:
         """
         Query subtitle provider for matching subtitles.
@@ -112,6 +284,7 @@ class SubtitleManager:
             # Subtitle search requires provider API key configured in settings
             return []
 
+        client = session or self.session
         try:
             if self.provider == "opensubtitles":
                 url = "https://api.opensubtitles.com/api/v1/subtitles"
@@ -125,7 +298,7 @@ class SubtitleManager:
                     "episode_number": episode,
                     "languages": ",".join(langs)
                 }
-                resp = self.session.get(url, headers=headers, params=params, timeout=10)
+                resp = client.get(url, headers=headers, params=params, timeout=10)
                 if resp.status_code == 200:
                     data = resp.json()
                     results = []
@@ -152,7 +325,7 @@ class SubtitleManager:
                     "episode_number": episode,
                     "languages": ",".join(langs)
                 }
-                resp = self.session.get(url, params=params, timeout=10)
+                resp = client.get(url, params=params, timeout=10)
                 if resp.status_code == 200:
                     data = resp.json()
                     results = []
@@ -224,7 +397,7 @@ class SubtitleManager:
                     if link:
                         sub_file = self.session.get(link, timeout=10)
                         return sub_file.text
-            elif self.provider == "subdl" and sub_item.get("url"):
+            elif sub_item.get("url"):
                 res = self.session.get(sub_item["url"], timeout=10)
                 if res.status_code == 200:
                     return res.text

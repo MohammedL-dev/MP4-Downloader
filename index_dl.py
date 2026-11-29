@@ -435,6 +435,26 @@ def match_tmdb(site, ref, category="auto", deep=False, origin=ic.DEFAULT_ORIGIN,
 # =============================================================================
 # List a show
 # =============================================================================
+def extract_subtitles_from_entries(entries, season_num=None):
+    subs = []
+    from pathlib import PurePosixPath
+    for e in (entries or []):
+        if e.is_dir:
+            continue
+        ext = PurePosixPath(e.name).suffix.lstrip(".").lower()
+        if ext in ic.SIDECAR_EXT and ext not in ("nfo", "idx"):
+            p = ic.parse_name(e.name, season_num)
+            subs.append({
+                "name": e.name,
+                "url": e.href,
+                "size": e.size,
+                "season": season_num if season_num is not None else p.season,
+                "episode": p.episode,
+                "format": ext,
+            })
+    return subs
+
+
 def collect(site, url, want_seasons=None):
     info = ic.classify_url(url)
     if info.kind in ("root", "category", "file"):
@@ -443,7 +463,7 @@ def collect(site, url, want_seasons=None):
     movie_mode = info.category == "movies"
     show = info.segments[1] if len(info.segments) > 1 else info.segments[0]
     data = {"show": show, "url": info.url, "origin": info.origin, "category": info.category,
-            "movie_mode": movie_mode, "seasons": []}
+            "movie_mode": movie_mode, "seasons": [], "subtitles": []}
     if info.kind == "season":
         show = info.segments[1]
         data["show"] = show
@@ -454,6 +474,7 @@ def collect(site, url, want_seasons=None):
         num = ic.season_number(info.segments[-1])
         vs = ic.entries_to_variants(ents, num)
         data["seasons"].append(ic.season_to_json(num if num is not None else 1, info.segments[-1], info.url, vs))
+        data["subtitles"].extend(extract_subtitles_from_entries(ents, num))
         return data
     ents = site.list_dir(info.url)
     if ents is None:
@@ -465,6 +486,7 @@ def collect(site, url, want_seasons=None):
         vs = ic.entries_to_variants(files, None, movie_mode)
         if vs:
             data["seasons"].append(ic.season_to_json(0 if movie_mode else None, "(files in the main folder)", info.url, vs))
+        data["subtitles"].extend(extract_subtitles_from_entries(files, None))
     for n, e in sdirs:
         if want_seasons and n not in want_seasons:
             continue
@@ -474,6 +496,11 @@ def collect(site, url, want_seasons=None):
             continue
         vs = ic.entries_to_variants(sents, n)
         data["seasons"].append(ic.season_to_json(n, e.name, e.href, vs))
+        data["subtitles"].extend(extract_subtitles_from_entries(sents, n))
+    for sd in [e for e in ents if e.is_dir and e.name.lower() in ("subs", "subtitles", "sub")]:
+        subs_ents = site.list_dir(sd.href)
+        if subs_ents:
+            data["subtitles"].extend(extract_subtitles_from_entries(subs_ents, None))
     other = [e.name for n, e in dirs if n is None]
     if other:
         log("  (ignored folders: " + ", ".join(other[:8]) + ")")

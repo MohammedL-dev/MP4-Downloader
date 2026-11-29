@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>WitAnime Downloader</title>
+<link rel="icon" type="image/png" href="icon-sparkle.png">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -40,6 +41,7 @@
   <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
   <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></symbol>
   <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
+  <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
   <symbol id="i-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></symbol>
   <symbol id="i-star" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></symbol>
@@ -53,13 +55,14 @@
 
 <div class="app">
   <aside class="sidebar">
-    <div class="brand"><div class="brand-logo"><svg class="i"><use href="#i-download"/></svg></div><span>WitAnime<br><span style="font-weight:500;color:var(--muted);font-size:12px">Media Manager</span></span></div>
+    <div class="brand"><div class="brand-logo"><img src="icon-sparkle.png" alt="" class="brand-icon"></div><span>WitAnime<br><span style="font-weight:500;color:var(--muted);font-size:12px">Media Manager</span></span></div>
     <nav class="nav" aria-label="Main">
-      <button data-nav="new" title="Discover" aria-label="Discover" aria-current="page"><svg class="i"><use href="#i-search"/></svg><span class="t">Discover</span></button>
+      <button data-nav="new" title="Download" aria-label="Download" aria-current="page"><svg class="i"><use href="#i-download"/></svg><span class="t">Download</span></button>
       <button data-nav="queue" title="Queue" aria-label="Queue"><svg class="i"><use href="#i-list"/></svg><span class="t">Queue</span><i class="dot" id="queueDot" hidden></i></button>
       <button data-nav="watchlist" title="Watchlist" aria-label="Watchlist"><svg class="i"><use href="#i-bookmark"/></svg><span class="t">Watchlist</span><i class="dot" id="wlDot" hidden></i></button>
       <button data-nav="library" title="Library" aria-label="Library"><svg class="i"><use href="#i-library"/></svg><span class="t">Library</span></button>
       <button data-nav="downloads" title="Downloads" aria-label="Downloads"><svg class="i"><use href="#i-download"/></svg><span class="t">Downloads</span><i class="dot" id="dlDot" hidden></i></button>
+      <button data-nav="history" title="History" aria-label="History"><svg class="i"><use href="#i-clock"/></svg><span class="t">History</span></button>
       <button data-nav="settings" title="Settings" aria-label="Settings"><svg class="i"><use href="#i-settings"/></svg><span class="t">Settings</span></button>
     </nav>
     <div class="spacer"></div>
@@ -69,127 +72,104 @@
   </aside>
 
   <main class="main">
-    <!-- ===================== DISCOVER / NEW DOWNLOAD ===================== -->
-    <section class="view active" id="view-new" aria-label="Discover">
+    <!-- ===================== UNIFIED DOWNLOAD VIEW ===================== -->
+    <section class="view active" id="view-new" aria-label="Download">
       <div class="scroll" id="newScroll"><div class="page">
-        <header class="page-head"><h1>Discover &amp; Download</h1><p class="muted">Search movies, TV shows, and anime across WitAnime and 111477.</p></header>
+        <header class="page-head">
+          <h1>Download Media</h1>
+          <p class="muted">Search and download anime, TV series, and movies with a unified downloader.</p>
+        </header>
 
-        <!-- Unified Search -->
-        <div class="step" style="margin-bottom:28px">
-          <div class="field">
+        <!-- Source Selector (Segmented Control) -->
+        <div class="source-selector-bar">
+          <div class="source-segmented" role="radiogroup" aria-label="Download source">
+            <button class="source-seg-btn active" data-source="wit" role="radio" aria-checked="true" title="Search WitAnime for anime with Arabic subtitles">
+              <span class="seg-icon"><svg class="i"><use href="#i-play"/></svg></span>
+              <span class="seg-text">
+                <span class="seg-title">WitAnime</span>
+                <span class="seg-sub">Anime &bull; Arabic subtitles built-in</span>
+              </span>
+            </button>
+            <button class="source-seg-btn" data-source="idx" role="radio" aria-checked="false" title="Search 111477 for TV series, dramas and movies">
+              <span class="seg-icon"><svg class="i"><use href="#i-film"/></svg></span>
+              <span class="seg-text">
+                <span class="seg-title">111477</span>
+                <span class="seg-sub">Series, dramas &amp; movies</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Shared Search Section -->
+        <div class="search-section">
+          <div class="field search-field">
             <div class="input-wrap">
               <svg class="i lead"><use href="#i-search"/></svg>
-              <input id="unifQuery" class="input has-lead" type="text" spellcheck="false" autocomplete="off" placeholder="Unified search: Solo Leveling, Breaking Bad, Attack on Titan..." aria-label="Unified Search">
+              <input id="mainQuery" class="input has-lead" type="text" spellcheck="false" autocomplete="off" maxlength="500" placeholder="Type an anime title (e.g. Solo Leveling) or paste a link" aria-label="Search query">
             </div>
-            <button class="btn primary" id="unifSearchBtn" style="min-width:104px"><svg class="i sm"><use href="#i-search"/></svg>Search</button>
+            <!-- Category dropdown only visible when 111477 is selected -->
+            <select id="idxCat" class="select" style="width:170px;flex:none;display:none" aria-label="Category"></select>
+            <button class="btn" id="mainPaste" title="Paste link or text from clipboard"><svg class="i sm"><use href="#i-clipboard"/></svg>Paste</button>
+            <button class="btn primary" id="mainSearchBtn" style="min-width:104px"><svg class="i sm"><use href="#i-search"/></svg>Search</button>
           </div>
-          <div class="pills-row" id="unifPills">
-            <button class="pill-btn active" data-cat="all">All</button>
-            <button class="pill-btn" data-cat="anime">Anime</button>
-            <button class="pill-btn" data-cat="tv">TV Shows</button>
-            <button class="pill-btn" data-cat="movie">Movies</button>
-          </div>
-          <div id="unifResults"></div>
+          <div class="feedback info" id="mainSearchFb" role="status" style="display:none;margin-top:8px"></div>
+          
+          <!-- Shared Search Results -->
+          <div id="mainResults" style="margin-top:14px"></div>
         </div>
 
-        <div class="step">
-          <div class="step-head"><span class="step-no">1</span><h2>Choose download source</h2></div>
-          <div class="sources" role="radiogroup" aria-label="Download source">
-            <button class="source" role="radio" data-source="wit" aria-checked="true">
-              <span class="ico"><svg class="i lg"><use href="#i-play"/></svg></span>
-              <span><span class="t">WitAnime</span><span class="d" style="display:block">Search for anime and download Arabic subtitled episodes.</span></span>
-              <svg class="i tick"><use href="#i-circle-check"/></svg>
-            </button>
-            <button class="source" role="radio" data-source="idx" aria-checked="false">
-              <span class="ico"><svg class="i lg"><use href="#i-film"/></svg></span>
-              <span><span class="t">111477</span><span class="d" style="display:block">Search and download TV series, dramas and movies with smart release selection.</span></span>
-              <svg class="i tick"><use href="#i-circle-check"/></svg>
-            </button>
-          </div>
-        </div>
+        <!-- Active Show Workflow (Displayed once a show is chosen) -->
+        <div id="showWorkflow" hidden>
+          <!-- Show Summary Card -->
+          <div id="selectedShowCard" class="panel show-header-panel"></div>
+          <div id="tmdbRelatedSection" class="tmdb-related" hidden></div>
 
-        <!-- ---------- WitAnime ---------- -->
-        <div id="witPanel">
-          <div class="step">
-            <div class="step-head"><span class="step-no">2</span><h2><label for="witQuery">Search WitAnime or paste a link</label></h2></div>
-            <div class="field">
-              <div class="input-wrap">
-                <svg class="i lead"><use href="#i-search"/></svg>
-                <input id="witQuery" class="input has-lead" type="text" spellcheck="false" autocomplete="off" maxlength="500" placeholder="Type an anime title (e.g. Solo Leveling) or paste a link" aria-describedby="witSearchFb">
-              </div>
-              <button class="btn" id="witPaste" title="Paste link or text from clipboard"><svg class="i sm"><use href="#i-clipboard"/></svg>Paste</button>
-              <button class="btn primary" id="witSearch" style="min-width:104px"><svg class="i sm"><use href="#i-search"/></svg>Search</button>
-            </div>
-            <input type="hidden" id="witUrl" value="">
-            <div class="feedback info" id="witSearchFb" role="status"></div>
-            <div id="witResults" style="margin-top:12px"></div>
-            <div id="witSelected" hidden></div>
-          </div>
-          <div class="step">
-            <div class="step-head"><span class="step-no">3</span><h2>Choose episodes</h2><span class="aside count-badge" id="witCount"></span></div>
-            <div id="witEpisodes"></div>
-          </div>
-          <div class="step">
-            <div class="step-head"><span class="step-no">4</span><h2>Quality</h2></div>
-            <div class="choice-grid" id="witQuality" role="radiogroup" aria-label="Video quality"></div>
-            <div class="panel pad" style="margin-top:12px"><div class="row" style="padding:0;border:0">
-              <div class="txt"><div class="lbl" id="fbLbl">If a quality is not available, use a lower one</div><div class="desc">Some episodes do not offer every quality. When this is on, the downloader tries Full HD, HD, then SD instead of skipping.</div></div>
-              <label class="switch"><input type="checkbox" id="witFallback" aria-labelledby="fbLbl"><span class="track"></span></label>
-            </div></div>
-          </div>
-        </div>
-
-        <!-- ---------- 111477 ---------- -->
-        <div id="idxPanel" hidden>
-          <div class="step">
-            <div class="step-head"><span class="step-no">2</span><h2><label for="idxQuery">Find a show or movie on 111477</label></h2></div>
-            <div class="field">
-              <div class="input-wrap">
-                <svg class="i lead"><use href="#i-search"/></svg>
-                <input id="idxQuery" class="input has-lead" type="text" spellcheck="false" autocomplete="off" placeholder="Type a title, e.g. Ben 10 - or paste a folder link">
-              </div>
-              <select id="idxCat" class="select" style="width:180px;flex:none" aria-label="Category"></select>
-              <button class="btn primary" id="idxFind" style="min-width:92px"><svg class="i sm"><use href="#i-search"/></svg>Find</button>
-            </div>
-            <div class="feedback info" id="idxFindFb" role="status"></div>
-            <div id="idxResults" style="margin-top:12px"></div>
-          </div>
-          <div id="idxLoaded" hidden>
-            <div class="step"><div id="idxShowHead"></div></div>
-            <div class="step">
-              <div class="step-head"><span class="step-no">3</span><h2>Smart profile &amp; release version</h2></div>
+          <!-- 111477 Specific Controls (Release versions & Smart profile) -->
+          <div id="idxSpecificSection" hidden>
+            <div class="section-block">
+              <div class="section-head"><h3>Release Version &amp; Quality</h3></div>
               <div id="smartProfileContainer"></div>
               <div id="idxSeason" style="margin-bottom:12px"></div>
               <div id="idxVersions"></div>
             </div>
-            <div class="step">
-              <div class="step-head"><span class="step-no">4</span><h2>Choose episodes</h2><span class="aside count-badge" id="idxCount"></span></div>
-              <div id="idxEpisodes"></div>
+
+            <!-- Subtitle Discovery Box for 111477 (Requirement 3) -->
+            <div id="subDiscoveryBox" style="margin-top:16px"></div>
+          </div>
+
+          <!-- WitAnime Subtitle Notice (Requirement 3: No external search, just clean info) -->
+          <div id="witSpecificSection" hidden>
+            <div class="panel pad" style="margin-top:12px;background:var(--surface-2);border-color:var(--border)">
+              <div style="display:flex;align-items:center;gap:10px">
+                <svg class="i sm" style="color:var(--accent)"><use href="#i-info"/></svg>
+                <span class="small" style="color:var(--text)">Subtitles: Arabic subtitles are embedded into WitAnime video episodes.</span>
+              </div>
             </div>
+          </div>
+
+          <!-- Unified Episode Selection Section (Requirement 7) -->
+          <div class="section-block" id="episodesSection" style="margin-top:20px">
+            <div class="section-head">
+              <h3>Choose Episodes</h3>
+              <div class="aside count-badge" id="episodesCount"></div>
+            </div>
+
+            <!-- Storage & Download Progress Bar (Distinguishes on-disk vs downloaded vs remaining) -->
+            <div class="storage-workflow-bar" id="storageStatusBar"></div>
+
+            <!-- Episodes Container -->
+            <div id="episodesContainer"></div>
+          </div>
+
+          <!-- Review Panel -->
+          <div class="section-block" style="margin-top:20px">
+            <div class="section-head"><h3>Review Download</h3></div>
+            <div class="panel review" id="review"></div>
           </div>
         </div>
 
-        <!-- ---------- shared: destination ---------- -->
-        <div class="step" id="destStep">
-          <div class="step-head"><span class="step-no" id="destNo">5</span><h2><label for="destPath">Where should the files be saved?</label></h2></div>
-          <div class="field">
-            <div class="input-wrap">
-              <svg class="i lead"><use href="#i-folder"/></svg>
-              <input id="destPath" class="input has-lead" type="text" spellcheck="false" autocomplete="off" aria-describedby="destFb">
-            </div>
-            <button class="btn" id="destBrowse"><svg class="i sm"><use href="#i-folder-open"/></svg>Browse...</button>
-          </div>
-          <div class="feedback info" id="destFb" role="status"></div>
-          <div id="destExtra"></div>
-        </div>
-
-        <div class="step"><details class="collapse" id="advanced"><summary><svg class="i"><use href="#i-settings"/></svg><span>Advanced settings</span><span id="advBadge"></span><svg class="i chev"><use href="#i-chevron-down"/></svg></summary><div class="body" id="advBody"></div></details></div>
-
-        <div class="step">
-          <div class="step-head"><h2>Review</h2></div>
-          <div class="panel review" id="review"></div>
-        </div>
       </div></div>
+
       <div class="footer"><div class="inner">
         <div class="why" id="why"></div>
         <button class="btn lg" id="queueBtn"><svg class="i sm"><use href="#i-plus"/></svg><span>Add to Queue</span></button>
@@ -217,6 +197,11 @@
       <div class="scroll"><div class="page" id="dlPage"></div></div>
     </section>
 
+    <!-- ===================== DOWNLOAD HISTORY ===================== -->
+    <section class="view" id="view-history" aria-label="Download History">
+      <div class="scroll"><div class="page" id="historyPage"></div></div>
+    </section>
+
     <!-- ===================== SETTINGS ===================== -->
     <section class="view" id="view-settings" aria-label="Settings">
       <div class="scroll"><div class="page" id="setPage"></div></div>
@@ -224,26 +209,18 @@
   </main>
 </div>
 
-<!-- Source Picker Dialog -->
-<dialog id="sourceDlg" class="wide"><div class="dlg">
-  <h2 id="srcDlgTitle">Choose Source</h2>
-  <div id="srcDlgDesc" class="msg"></div>
-  <div id="srcDlgChoices" class="source-choice-list"></div>
-  <div class="acts"><button class="btn" id="srcDlgClose">Cancel</button></div>
-</div></dialog>
-
 <!-- Missing Episodes Dialog -->
 <dialog id="missingDlg"><div class="dlg">
   <h2 id="missingDlgTitle">Missing Episodes</h2>
   <div id="missingDlgList" class="msg" style="max-height:260px;overflow-y:auto;margin:12px 0"></div>
-  <div class="acts"><button class="btn" id="missingDlgClose">Close</button><button class="btn primary" id="missingDlgSearch">Search in Discover</button></div>
+  <div class="acts"><button class="btn" id="missingDlgClose">Close</button><button class="btn primary" id="missingDlgSearch">Search on Download</button></div>
 </div></dialog>
 
 <dialog id="dlg"><div class="dlg"><h2 id="dlgTitle"></h2><div class="msg" id="dlgMsg"></div><div class="acts" id="dlgActs"></div></div></dialog>
 <dialog id="helpDlg" class="wide"><div class="dlg">
   <h2>WitAnime Media Manager Help</h2>
   <ol>
-    <li><b>Discover:</b> Use unified search across WitAnime and 111477 or choose a source directly.</li>
+    <li><b>Download:</b> Choose WitAnime or 111477 first, then search and pick a show.</li>
     <li><b>Smart Profiles:</b> Balanced (1080p target), Best Quality (BluRay/Remux), or Smallest Size.</li>
     <li><b>Queue:</b> Add multiple downloads and let them process safely in sequence.</li>
     <li><b>Watchlist:</b> Track ongoing shows and auto-detect new episodes.</li>
@@ -261,13 +238,14 @@
     <div class="wizard-title-group">
       <span class="wizard-badge">FIRST-TIME SETUP</span>
       <h2 id="wizHeading" style="margin-top:6px">Welcome to WitAnime Downloader!</h2>
-      <p class="muted" id="wizSubheading">Let's set your preferences in 3 quick steps. You can change these anytime in Settings.</p>
+      <p class="muted" id="wizSubheading">Let's set your preferences in 5 quick steps. You can change these anytime in Settings.</p>
     </div>
     <div class="wizard-steps-indicator" id="wizStepDots">
       <span class="step-dot active" data-step="1"></span>
       <span class="step-dot" data-step="2"></span>
       <span class="step-dot" data-step="3"></span>
       <span class="step-dot" data-step="4"></span>
+      <span class="step-dot" data-step="5"></span>
     </div>
   </div>
 
@@ -342,8 +320,59 @@
       </div>
     </div>
 
-    <!-- STEP 3: Audio & Subtitles -->
+    <!-- STEP 3: Folder & Filename Organization -->
     <div class="wiz-step" id="wizStep3" hidden>
+      <div class="wiz-card">
+        <div class="wiz-card-head">
+          <svg class="i lg wiz-icon"><use href="#i-folder"/></svg>
+          <div>
+            <h3>Folder &amp; filename organization</h3>
+            <p class="muted">Choose how your series folders and video files should be named on disk.</p>
+          </div>
+        </div>
+        <div style="margin-top:14px">
+          <label class="field-lbl">Folder Layout</label>
+          <div class="wiz-quality-options" role="radiogroup">
+            <div class="wiz-option-card active" data-layout="flat">
+              <input type="radio" name="wizLayout" value="flat" id="wlFlat" checked>
+              <label for="wlFlat" class="wiz-option-content">
+                <div class="wiz-opt-title">One folder per show <span class="tag-pill">Recommended</span></div>
+                <div class="wiz-opt-desc">All episodes stored together in <code>Show Name/</code>. Simple and clean.</div>
+              </label>
+            </div>
+            <div class="wiz-option-card" data-layout="plex">
+              <input type="radio" name="wizLayout" value="plex" id="wlPlex">
+              <label for="wlPlex" class="wiz-option-content">
+                <div class="wiz-opt-title">Separate season folders (Plex / Jellyfin)</div>
+                <div class="wiz-opt-desc">Episodes organized into <code>Show Name/Season 01/</code> for media servers.</div>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div style="margin-top:16px">
+          <label class="field-lbl">Episode Filename Format</label>
+          <div class="wiz-quality-options" role="radiogroup">
+            <div class="wiz-option-card active" data-naming="clean">
+              <input type="radio" name="wizNaming" value="clean" id="wnClean" checked>
+              <label for="wnClean" class="wiz-option-content">
+                <div class="wiz-opt-title">Clean episode names <span class="tag-pill">Recommended</span></div>
+                <div class="wiz-opt-desc">Standard naming format: <code>Show Name - S01E01.mkv</code>.</div>
+              </label>
+            </div>
+            <div class="wiz-option-card" data-naming="original">
+              <input type="radio" name="wizNaming" value="original" id="wnOrig">
+              <label for="wnOrig" class="wiz-option-content">
+                <div class="wiz-opt-title">Original filenames</div>
+                <div class="wiz-opt-desc">Keep the exact filenames as uploaded to the server.</div>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- STEP 4: Audio & Subtitles -->
+    <div class="wiz-step" id="wizStep4" hidden>
       <div class="wiz-card">
         <div class="wiz-card-head">
           <svg class="i lg wiz-icon"><use href="#i-globe"/></svg>
@@ -384,11 +413,18 @@
             </div>
           </div>
         </div>
+        <div style="margin-top:16px">
+          <label class="field-lbl" for="wizBatchSize">Limited storage: episodes per batch</label>
+          <div class="panel pad" style="margin-top:6px;display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+            <input id="wizBatchSize" class="input sm num" type="number" min="1" max="100" step="1" value="7" style="width:90px" aria-label="Episodes per batch">
+            <span class="muted small" style="flex:1;min-width:220px">“Select Next Batch” picks this many unseen episodes. Episodes already on disk or downloaded before are skipped, so you can work through a large show without running out of space.</span>
+          </div>
+        </div>
       </div>
     </div>
 
-    <!-- STEP 4: Ready to Start! -->
-    <div class="wiz-step" id="wizStep4" hidden>
+    <!-- STEP 5: Ready to Start! -->
+    <div class="wiz-step" id="wizStep5" hidden>
       <div class="wiz-card" style="text-align:center;padding:18px 12px">
         <div class="wiz-finish-ico"><svg class="i lg" style="width:48px;height:48px;color:var(--ok)"><use href="#i-circle-check"/></svg></div>
         <h3 style="font-size:20px;margin:12px 0 6px">Setup Complete!</h3>

@@ -204,3 +204,18 @@ ranked by title similarity and release year. It NEVER picks for you: choose the 
  * TMDB key: tmdb_config.json (token / api_key) or the environment variables TMDB_TOKEN / TMDB_API_KEY.
  * New files: tmdb_client.py, tmdb_match.py, tmdb_config.json, tests/test_tmdb.py.
    Changed: index_dl.py (--tmdb-match), app_backend.py, ui/*, tests/fake_engine.py.
+
+WINDOWS EXECUTABLE BUILD (UPDATED ICON)
+---------------------------------------
+The Windows app, uninstaller, and setup installer use ui/icon.ico. This is the
+sparkles download icon. After changing the Python or UI source, rebuild the
+Windows executables on Windows (not Linux/macOS):
+
+  1. Install the packages from requirements.txt.
+  2. Run: python build_distribution.py
+  3. The rebuilt executables are written to dist/ and the main app/uninstaller
+     are copied into the project folder.
+
+The pre-existing .exe files in an update archive are not automatically rebuilt
+when the source code changes. Run this build step to make the executable include
+these updates and the sparkles icon.

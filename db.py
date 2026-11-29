@@ -27,7 +27,7 @@ def get_connection(db_path=None) -> sqlite3.Connection:
     return conn
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 MIGRATIONS = {
     1: """
@@ -117,6 +117,22 @@ MIGRATIONS = {
         read INTEGER DEFAULT 0,
         created_at REAL NOT NULL
     );
+    """,
+    2: """
+    CREATE TABLE IF NOT EXISTS download_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,
+        show_id TEXT NOT NULL,
+        show_title TEXT NOT NULL,
+        season INTEGER DEFAULT 1,
+        episode INTEGER NOT NULL,
+        episode_end INTEGER,
+        episode_key TEXT NOT NULL,
+        file_path TEXT DEFAULT '',
+        downloaded_at REAL NOT NULL,
+        UNIQUE(source, show_id, episode_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_dl_history_lookup ON download_history(source, show_id);
     """
 }
 
@@ -138,5 +154,69 @@ def init_db(db_path=None):
             conn.close()
 
 
+def record_download(source: str, show_id: str, show_title: str, season: int, episode: int,
+                    episode_key: str, file_path: str = "", episode_end: int = None,
+                    db_path=None) -> bool:
+    """Record an episode download into persistent history. Survives file deletion."""
+    with _write_lock:
+        conn = get_connection(db_path)
+        try:
+            conn.execute("""
+                INSERT INTO download_history (source, show_id, show_title, season, episode, episode_end, episode_key, file_path, downloaded_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source, show_id, episode_key) DO UPDATE SET
+                    file_path = excluded.file_path,
+                    downloaded_at = excluded.downloaded_at;
+            """, (str(source), str(show_id), str(show_title), season, episode, episode_end, str(episode_key), str(file_path), time.time()))
+            conn.commit()
+            return True
+        except Exception:
+            return False
+        finally:
+            conn.close()
+
+
+def get_download_history(source: str, show_id: str, db_path=None) -> list:
+    """Retrieve all previously downloaded episodes for a show."""
+    conn = get_connection(db_path)
+    try:
+        cur = conn.execute("""
+            SELECT id, source, show_id, show_title, season, episode, episode_end, episode_key, file_path, downloaded_at
+            FROM download_history
+            WHERE source = ? AND show_id = ?
+            ORDER BY season ASC, episode ASC;
+        """, (str(source), str(show_id)))
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def clear_download_history(source: str, show_id: str, db_path=None) -> bool:
+    """Clear download history for a show."""
+    with _write_lock:
+        conn = get_connection(db_path)
+        try:
+            conn.execute("DELETE FROM download_history WHERE source = ? AND show_id = ?;", (str(source), str(show_id)))
+            conn.commit()
+            return True
+        except Exception:
+            return False
+        finally:
+            conn.close()
+
+
 # Ensure database is initialized on import
 init_db()
+
+
+def get_all_download_history(limit=500, db_path=None):
+    """Return the newest completed media entries across both sources."""
+    conn = get_connection(db_path)
+    try:
+        cur = conn.execute("""
+            SELECT id, source, show_id, show_title, season, episode, episode_end, episode_key, file_path, downloaded_at
+            FROM download_history ORDER BY downloaded_at DESC, id DESC LIMIT ?;
+        """, (max(1, min(int(limit or 500), 2000)),))
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()

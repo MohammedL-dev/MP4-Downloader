@@ -189,13 +189,13 @@ def main():
     frm.pack(fill="both", expand=True)
 
     # ---- form ----------------------------------------------------------------
-    ttk.Label(frm, text="1. Paste the link of ANY episode of the anime:",
+    ttk.Label(frm, text="Paste the link of ANY episode of the anime:",
               font=("Segoe UI", 10, "bold")).grid(row=0, column=0, columnspan=4, sticky="w", **pad)
     ttk.Entry(frm, textvariable=url_var).grid(row=1, column=0, columnspan=4, sticky="we", **pad)
     ttk.Label(frm, text="Example: https://witanime.site/watch/chii-fuyo/1",
               foreground="#777").grid(row=2, column=0, columnspan=4, sticky="w", padx=10)
 
-    ttk.Label(frm, text="2. Which episodes?", font=("Segoe UI", 10, "bold")).grid(
+    ttk.Label(frm, text="Choose episodes:", font=("Segoe UI", 10, "bold")).grid(
         row=3, column=0, columnspan=4, sticky="w", **pad)
     ttk.Label(frm, text="From episode").grid(row=4, column=0, sticky="e", **pad)
     ttk.Entry(frm, textvariable=start_var, width=8).grid(row=4, column=1, sticky="w", **pad)
@@ -204,7 +204,7 @@ def main():
     ttk.Label(frm, text="(leave both empty = from the link's episode to the last one)",
               foreground="#777").grid(row=5, column=0, columnspan=4, sticky="w", padx=10)
 
-    ttk.Label(frm, text="3. Quality and server", font=("Segoe UI", 10, "bold")).grid(
+    ttk.Label(frm, text="Quality and server", font=("Segoe UI", 10, "bold")).grid(
         row=6, column=0, columnspan=4, sticky="w", **pad)
     ttk.Label(frm, text="Quality").grid(row=7, column=0, sticky="e", **pad)
     ttk.Combobox(frm, textvariable=quality_var, values=["FHD", "HD", "SD"],

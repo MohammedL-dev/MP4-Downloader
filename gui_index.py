@@ -43,7 +43,7 @@ class IndexPanel:
         f = self.frame = ttk.Frame(parent)
         bold = ("Segoe UI", 10, "bold")
         grey = "#777"
-        ttk.Label(f, text="1. Type the show name, or paste the link of its folder on the site:",
+        ttk.Label(f, text="Find a show by name or paste its folder link:",
                   font=bold).grid(row=0, column=0, columnspan=4, sticky="w", padx=10, pady=(4, 2))
         ttk.Entry(f, textvariable=self.query).grid(row=1, column=0, columnspan=2, sticky="we", padx=10, pady=2)
         ttk.Combobox(f, textvariable=self.category, values=CATEGORY_CHOICES, state="readonly",
@@ -61,7 +61,7 @@ class IndexPanel:
         self.use_btn.pack(side="left", padx=8)
         self.cand_list.bind("<Double-Button-1>", lambda e: self.on_use_candidate())
 
-        ttk.Label(f, text="2. Choose ONE version (all the versions found are listed):", font=bold).grid(
+        ttk.Label(f, text="Choose ONE version (all the versions found are listed):", font=bold).grid(
             row=4, column=0, columnspan=4, sticky="w", padx=10, pady=(10, 2))
         bar = ttk.Frame(f)
         bar.grid(row=5, column=0, columnspan=4, sticky="we", padx=10)
@@ -93,7 +93,7 @@ class IndexPanel:
                   foreground=grey, wraplength=760, justify="left").grid(
             row=7, column=0, columnspan=4, sticky="w", padx=10)
 
-        ttk.Label(f, text="3. Which episodes of that version?", font=bold).grid(
+        ttk.Label(f, text="Choose episodes from that version:", font=bold).grid(
             row=8, column=0, columnspan=4, sticky="w", padx=10, pady=(8, 2))
         er = ttk.Frame(f)
         er.grid(row=9, column=0, columnspan=4, sticky="we", padx=10)

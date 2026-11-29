@@ -131,6 +131,23 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(tc.TmdbError):
             tc.reference("person", 1)
 
+    def test_collection_returns_movie_parts(self):
+        payload = {"id": 9, "name": "Example Collection", "parts": [
+            {"id": 2, "title": "Part Two", "release_date": "2002-01-01", "poster_path": "/b.jpg"},
+            {"id": 1, "title": "Part One", "release_date": "2001-01-01", "poster_path": "/a.jpg"},
+        ]}
+        with mock.patch.object(tc, "_get", return_value=payload):
+            r = tc.collection(9)
+        self.assertEqual(r["name"], "Example Collection")
+        self.assertEqual([x["title"] for x in r["movies"]], ["Part One", "Part Two"])
+
+    def test_tv_recommendations_are_limited_to_four_and_typed(self):
+        payload = {"results": [{"id": i, "name": f"Show {i}", "first_air_date": "2020-01-01"} for i in range(1, 8)]}
+        with mock.patch.object(tc, "_get", return_value=payload):
+            r = tc.recommendations("tv", 99)
+        self.assertEqual(len(r), 4)
+        self.assertTrue(all(x["media_type"] == "tv" for x in r))
+
     def test_poster_only_from_tmdb_host(self):
         with self.assertRaises(tc.TmdbError):
             tc.fetch_poster("https://evil.example/x.jpg")

@@ -11,6 +11,7 @@ from app_backend import (
     Api,
     JobTracker,
     Settings,
+    _episode_keys_from_filename,
     explain_error,
     find_episode_file,
     friendly_failure,
@@ -136,6 +137,9 @@ class TestFirstRunWizard(unittest.TestCase):
             "pref_audio": "original",
             "sub_auto": True,
             "sub_langs": ["ar"],
+            "idx_layout": "plex",
+            "idx_naming": "original",
+            "batch_size": 5,
         }
         res = api.complete_wizard(prefs)
         self.assertTrue(res["ok"])
@@ -149,6 +153,10 @@ class TestFirstRunWizard(unittest.TestCase):
         self.assertTrue(loaded["allow_lower"])
         self.assertEqual(loaded["pref_audio"], "original")
         self.assertEqual(loaded["sub_langs"], ["ar"])
+        self.assertEqual(loaded["idx_layout"], "plex")
+        self.assertEqual(loaded["idx_naming"], "original")
+        self.assertEqual(loaded["batch_size"], 5)
+        self.assertTrue(str(loaded.get("dir_idx", "")).endswith("Series"))
 
         # Reset wizard
         reset_res = api.reset_wizard()
@@ -172,19 +180,39 @@ class TestWitUiSimplification(unittest.TestCase):
         self.assertNotIn('id="witUrlFb"', self.html)
         self.assertNotIn('id="witUrlIcon"', self.html)
 
-    def test_search_and_paste_elements_present(self):
-        self.assertIn('id="witQuery"', self.html)
-        self.assertIn('id="witPaste"', self.html)
-        self.assertIn('id="witSearch"', self.html)
-        self.assertIn('id="witEpisodes"', self.html)
-        self.assertIn('id="witCount"', self.html)
-        self.assertIn('<input type="hidden" id="witUrl"', self.html)
+    def test_unified_download_ui_present(self):
+        self.assertIn('id="mainQuery"', self.html)
+        self.assertIn('id="mainPaste"', self.html)
+        self.assertIn('id="mainSearchBtn"', self.html)
+        self.assertIn('id="showWorkflow"', self.html)
+        self.assertIn('id="episodesContainer"', self.html)
+        self.assertIn('id="episodesCount"', self.html)
+        self.assertIn('id="subDiscoveryBox"', self.html)
+        self.assertIn('id="storageStatusBar"', self.html)
+        self.assertIn('data-source="wit"', self.html)
+        self.assertIn('data-source="idx"', self.html)
+        self.assertNotIn('id="unifQuery"', self.html)
+        self.assertNotIn("Global Search", self.html)
+        self.assertIn('id="wizStep5"', self.html)
+        self.assertIn("Limited storage: episodes per batch", self.html)
 
     def test_url_detection_in_app_js(self):
         self.assertIn("function parseWitUrl(", self.js)
         self.assertIn("WIT_RE = /https?:\\/\\/[^\\/\\s]+\\/(?:watch|episode)\\/", self.js)
         self.assertIn("parseWitUrl(q)", self.js)
         self.assertIn("wit_open", self.js)
+        self.assertIn("function runSubtitleDiscovery", self.js)
+        self.assertIn("function selectNextBatch", self.js)
+        self.assertIn("get_show_history", self.js)
+        self.assertIn("WIZ_TOTAL_STEPS = 5", self.js)
+
+
+class TestDownloadHistoryKeys(unittest.TestCase):
+    def test_episode_keys_from_filename(self):
+        self.assertEqual(_episode_keys_from_filename("Show Name - S01E07", "idx"), {"1:7", "7"})
+        self.assertEqual(_episode_keys_from_filename("Show Name - S02E03", "wit"), {"3"})
+        self.assertEqual(_episode_keys_from_filename("Solo Leveling - 12", "wit"), {"12"})
+        self.assertEqual(_episode_keys_from_filename("Demo E05", "idx"), {"1:5", "5"})
 
 
 if __name__ == "__main__":

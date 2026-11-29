@@ -213,10 +213,36 @@ def reference(media_type, tmdb_id, language=None):
         "original_language": d.get("original_language") or "",
         "genres": [g.get("name") for g in d.get("genres") or [] if g.get("name")],
         "seasons": d.get("number_of_seasons") or 0,
+        "collection": ({"id": (d.get("belongs_to_collection") or {}).get("id"), "name": (d.get("belongs_to_collection") or {}).get("name")} if movie and d.get("belongs_to_collection") else None),
     }
     if not ref["title"] and not ref["original_title"]:
         raise TmdbError("TMDB returned no title for that entry.", "error")
     return ref
+
+
+
+def collection(collection_id):
+    """Return the movie parts of a TMDB collection in release order."""
+    data = _get(f"/collection/{int(collection_id)}", {"language": LANGUAGE})
+    items = [card({**x, "media_type": "movie"}) for x in (data.get("parts") or [])]
+    items = [x for x in items if x]
+    items.sort(key=lambda x: (x.get("year") or 0, x.get("title") or ""))
+    return {"id": data.get("id"), "name": data.get("name") or "Collection", "overview": _short(data.get("overview"), 320), "movies": items}
+
+
+def recommendations(media_type, tmdb_id):
+    """Return up to four recommended movies or TV shows from TMDB."""
+    if media_type not in ("movie", "tv"):
+        raise TmdbError("That result is not a movie or a TV show.", "error")
+    data = _get(f"/{media_type}/{int(tmdb_id)}/recommendations", {"language": LANGUAGE, "page": 1})
+    out = []
+    for item in data.get("results") or []:
+        c = card({**item, "media_type": media_type})
+        if c:
+            out.append(c)
+        if len(out) == 4:
+            break
+    return out
 
 
 def fetch_poster(url):
