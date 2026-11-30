@@ -1154,6 +1154,8 @@ class Api:
                         subtitle=f"WitAnime - {rng}")
         tr.slug = slug
         tr.episodes_list = episodes or []
+        tr.poster_url = str(o.get("poster_url") or "")
+        tr.media_type = "anime"
         return self._launch_job(tr, cmd)
 
     # ------------------------------------------------------------------------- WitAnime search
@@ -1258,17 +1260,21 @@ class Api:
     def _record_tracker_history(self, tracker):
         if not tracker or not tracker.source:
             return
+        poster_url = str(getattr(tracker, "poster_url", "") or "")
+        media_type = str(getattr(tracker, "media_type", "") or "")
         if tracker.source == "wit":
             slug = getattr(tracker, "slug", "") or tracker.title
             eps = getattr(tracker, "episodes_list", [])
             if eps:
                 for ep in eps:
-                    db.record_download("wit", slug, tracker.title, 1, int(ep), str(ep), str(tracker.dest))
+                    db.record_download("wit", slug, tracker.title, 1, int(ep), str(ep), str(tracker.dest),
+                                       poster_url=poster_url, media_type=media_type or "anime")
             elif tracker.order:
                 for ep_id in tracker.order:
                     m = re.search(r"\d+", str(ep_id))
                     ep = int(m.group(0)) if m else 1
-                    db.record_download("wit", slug, tracker.title, 1, ep, str(ep), str(tracker.dest))
+                    db.record_download("wit", slug, tracker.title, 1, ep, str(ep), str(tracker.dest),
+                                       poster_url=poster_url, media_type=media_type or "anime")
         elif tracker.source == "idx":
             show_id = tracker.title
             items = getattr(tracker, "items_list", None)
@@ -1277,13 +1283,15 @@ class Api:
                     s = it.get("season") if it.get("season") is not None else 1
                     ep = it.get("episode") if it.get("episode") is not None else 1
                     key = f"{s}:{ep}"
-                    db.record_download("idx", show_id, tracker.title, s, ep, key, str(tracker.dest), it.get("episode_end"))
+                    db.record_download("idx", show_id, tracker.title, s, ep, key, str(tracker.dest), it.get("episode_end"),
+                                       poster_url=poster_url, media_type=media_type or "tv")
             elif tracker.order:
                 for tag in tracker.order:
                     m = re.search(r"S(\d+)E(\d+)", str(tag), re.I)
                     if m:
                         s, ep = int(m.group(1)), int(m.group(2))
-                        db.record_download("idx", show_id, tracker.title, s, ep, f"{s}:{ep}", str(tracker.dest))
+                        db.record_download("idx", show_id, tracker.title, s, ep, f"{s}:{ep}", str(tracker.dest),
+                                           poster_url=poster_url, media_type=media_type or "tv")
 
     @staticmethod
     def _season_for_video(video_path, root):
@@ -1439,11 +1447,14 @@ class Api:
             payload = json.loads(item.get("payload_json", "{}"))
         except Exception:
             pass
+        poster_url = str(item.get("poster_url") or payload.get("poster_url") or "")
+        media_type = str(item.get("media_type") or ("anime" if source == "wit" else "tv"))
         if source == "wit":
             slug = payload.get("slug") or title
             eps = payload.get("episodes", [])
             for ep in eps:
-                db.record_download("wit", slug, title, 1, int(ep), str(ep), str(dest))
+                db.record_download("wit", slug, title, 1, int(ep), str(ep), str(dest),
+                                   poster_url=poster_url, media_type="anime")
         elif source == "idx":
             plan = payload.get("plan") if isinstance(payload.get("plan"), dict) else payload
             items = plan.get("items", [])
@@ -1451,7 +1462,8 @@ class Api:
                 s = it.get("season") if it.get("season") is not None else 1
                 ep = it.get("episode") if it.get("episode") is not None else 1
                 key = f"{s}:{ep}"
-                db.record_download("idx", title, title, s, ep, key, str(dest), it.get("episode_end"))
+                db.record_download("idx", title, title, s, ep, key, str(dest), it.get("episode_end"),
+                                   poster_url=poster_url, media_type=media_type)
 
     def _on_download_complete(self, item):
         try:
@@ -1708,6 +1720,16 @@ class Api:
     @_guard
     def download_history_all(self, limit=500):
         return {"ok": True, "items": db.get_all_download_history(limit)}
+
+    @_guard
+    def history_set_poster(self, source, show_id, poster_url, media_type=""):
+        """Store a TMDB poster selected for a history show; only TMDB image URLs are accepted."""
+        from urllib.parse import urlparse
+        parsed = urlparse(str(poster_url or ""))
+        if parsed.scheme != "https" or parsed.netloc != tmdb_client.IMG_HOST:
+            return {"ok": False, "error": "Only TMDB poster URLs can be saved."}
+        ok = db.set_download_history_poster(source, show_id, poster_url, media_type)
+        return {"ok": bool(ok)}
 
     @_guard
     def tmdb_image(self, url):
@@ -1998,6 +2020,8 @@ class Api:
         tr = JobTracker("idx", plan["show"], qlabel, dest, eps, links_only,
                         subtitle="111477 - " + ("1 file" if len(items) == 1 else f"{len(items)} files"))
         tr.items_list = items
+        tr.poster_url = str(o.get("poster_url") or "")
+        tr.media_type = "movie" if data.get("movie_mode") else "tv"
         tr.sub_langs = o.get("sub_langs", [])
         tr.native_subtitles = list(data.get("subtitles") or [])
         tr.subtitle_plan = plan

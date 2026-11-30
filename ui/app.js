@@ -11,7 +11,7 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const icon = (n, cls = '') => `<svg class="i ${cls}" aria-hidden="true"><use href="#i-${n}"/></svg>`;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+const debounce = (fn, ms) => { let t; const wrapped = (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; wrapped.cancel = () => { clearTimeout(t); t = null; }; return wrapped; };
 async function call(name, ...args) {
   try { return await window.pywebview.api[name](...args); }
   catch (e) { return { ok: false, error: 'The program could not be reached (' + (e && e.message || e) + ').' }; }
@@ -59,6 +59,24 @@ function toast(msg, kind = '', ms = 4200) {
   $('#toasts').appendChild(t);
   setTimeout(() => t.remove(), ms);
 }
+const dialogReturnFocus = new WeakMap();
+function showDialog(d, returnTo = document.activeElement) {
+  if (!d) return;
+  if (returnTo && returnTo !== document.body) dialogReturnFocus.set(d, returnTo);
+  d.showModal();
+  requestAnimationFrame(() => {
+    if (!d.open) return;
+    const target = d.querySelector('[autofocus], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
+    if (target && !d.contains(document.activeElement)) target.focus({ preventScroll: true });
+  });
+}
+document.addEventListener('close', e => {
+  const d = e.target;
+  if (!(d instanceof HTMLDialogElement)) return;
+  const target = dialogReturnFocus.get(d);
+  dialogReturnFocus.delete(d);
+  if (target && target.isConnected && !target.disabled) requestAnimationFrame(() => target.focus({ preventScroll: true }));
+}, true);
 function confirmDialog({ title, message, ok = 'OK', cancel = 'Cancel', danger = false }) {
   return new Promise(res => {
     const d = $('#dlg');
@@ -67,7 +85,7 @@ function confirmDialog({ title, message, ok = 'OK', cancel = 'Cancel', danger = 
     const done = v => { d.close(); res(v); };
     $('#dlgNo').onclick = () => done(false); $('#dlgYes').onclick = () => done(true);
     d.oncancel = e => { e.preventDefault(); done(false); };
-    d.showModal(); $('#dlgNo').focus();
+    showDialog(d); $('#dlgNo').focus();
   });
 }
 
@@ -79,13 +97,16 @@ const S = {
          eps: [], sel: new Set(), summary: null, hint: '', spec: '', specNote: '', last: null, error: '', total: 0,
          subLangs: [], selTouched: false, loadTok: 0,
          tm: { phase: 'idle', q: '', results: [], ref: null, error: '', tok: 0, helperId: 0, skipped: [], problem: '', related: null, relatedLoading: false, collectionSelected: [], collectionOnly: false } },
-  wit: { phase: 'idle', query: '', results: [], total: null, error: '', anime: null, opening: null, tok: 0, eps: [], sel: new Set(), spec: '', specNote: null, hint: 'Examples: 1-12 or 1,3,5-8', last: null, url: '', selTouched: false },
+  wit: { phase: 'idle', query: '', results: [], total: null, error: '', anime: null, opening: null, tok: 0, eps: [], sel: new Set(), spec: '', specNote: null, hint: 'Examples: 1-12 or 1,3,5-8', last: null, url: '', selTouched: false, related: null, relatedLoading: false, relatedToken: 0 },
   audio: {}, helper: null, handledHelper: 0, cooldowns: {},
   job: null, jobStarted: null, logSeq: 0, logText: '', lastStart: null, unseen: null, openWhy: new Set(), prevStatus: null,
   smartProfile: null,
   queue: [], watchlist: [], library: [], libraryCat: 'all', librarySearch: '', libraryMissingOnly: false,
-  libraryScanning: false, activeMissing: null,
-  history: { downloadedKeys: new Set(), onDiskKeys: new Set(), batchSize: 7, loading: false },
+  libraryScanning: false, libraryScanError: '', libraryRequestId: 0, libraryTrigger: null, activeMissing: null,
+  downloadActionPending: false, downloadActionMode: '',
+  saveStatus: { state: 'saved', message: 'Saved' }, saveSeq: 0,
+  wizardValidationSeq: 0, wizardValidation: { pending: false, valid: false, path: '' },
+  history: { downloadedKeys: new Set(), onDiskKeys: new Set(), batchSize: 7, loading: false, groups: [], search: '', sort: 'recent' },
   subDiscovery: { phase: 'idle', found: false, languages: [], coverage: {}, selectedLangs: [], confirmed: false,
                   skipped: false, error: '', key: '', tok: 0 },
 };
@@ -95,13 +116,41 @@ const srvLabel = id => ((S.meta.servers || []).find(s => s.id === id) || { label
 const namingClean = () => (S.meta.naming && S.meta.naming.clean) || '{show} - S{season:02}E{episode:02}{ext}';
 const namingValue = () => (S.st.idx_naming === 'original' ? 'original' : namingClean());
 
-let saveFailShown = false;
-function noteSave(r) {
-  if (r && r.ok && r.saved === false) { if (!saveFailShown) { saveFailShown = true; toast('Settings were NOT saved: ' + (r.save_error || 'the file could not be written.') + ' They will be lost when the program closes.', 'err', 9000); } }
-  else if (r && r.ok) saveFailShown = false;
+function renderSaveStatus() {
+  const el = $('#settingsSaveStatus');
+  if (!el) return;
+  const state = S.saveStatus || { state: 'saved', message: 'Saved' };
+  el.className = 'settings-save-status ' + state.state;
+  el.setAttribute('role', state.state === 'error' ? 'alert' : 'status');
+  el.innerHTML = state.state === 'error'
+    ? `<span>${esc(state.message || 'Could not save settings. Changes may be lost when the program closes.')}</span><button class="btn sm" type="button" data-act="retrysettingssave">Retry</button>`
+    : `<span>${esc(state.message || (state.state === 'saving' ? 'Saving…' : 'Saved just now'))}</span>`;
+}
+function noteSave(r, seq = S.saveSeq) {
+  const failed = !r || r.ok !== true || r.saved === false;
+  if (seq === S.saveSeq) {
+    S.saveStatus = failed
+      ? { state: 'error', message: `Couldn’t save settings: ${(r && (r.save_error || r.error)) || 'The settings file could not be written.'} Changes are active for this session but may be lost when the program closes.` }
+      : { state: 'saved', message: 'Saved just now' };
+    renderSaveStatus();
+  }
   return r;
 }
-const saveNow = async () => noteSave(await call('save_settings', S.st));
+let saveInFlight = null;
+const saveNow = async () => {
+  // Serialize writes. A later edit waits for the current disk write, then saves
+  // the newest settings snapshot, so responses cannot reorder persisted state.
+  if (saveInFlight) { try { await saveInFlight; } catch { /* call() normally normalizes failures */ } }
+  const seq = ++S.saveSeq;
+  const snapshot = JSON.parse(JSON.stringify(S.st));
+  S.saveStatus = { state: 'saving', message: 'Saving…' }; renderSaveStatus();
+  const request = call('save_settings', snapshot);
+  saveInFlight = request;
+  const r = await request;
+  if (saveInFlight === request) saveInFlight = null;
+  noteSave(r, seq);
+  return r;
+};
 const saveSoon = debounce(saveNow, 350);
 function set(patch) { Object.assign(S.st, patch); saveSoon(); }
 const destKey = () => S.source === 'wit' ? 'dir' : 'dir_idx';
@@ -136,6 +185,8 @@ function go(screen) {
   if (screen === 'watchlist') renderWatchlist();
   if (screen === 'library') renderLibrary();
   updateDot();
+  const heading = $('#view-' + screen + ' .page-head h1');
+  if (heading) { heading.tabIndex = -1; requestAnimationFrame(() => heading.focus({ preventScroll: true })); }
 }
 function updateDot() {
   const d = $('#dlDot'), j = S.job; let cls = '', show = false;
@@ -154,6 +205,7 @@ function renderSource() {
     const on = b.dataset.source === S.source;
     b.classList.toggle('active', on);
     b.setAttribute('aria-checked', String(on));
+    b.tabIndex = on ? 0 : -1;
   });
   const cat = $('#idxCat');
   if (cat) cat.style.display = S.source === 'idx' ? 'inline-block' : 'none';
@@ -167,22 +219,22 @@ function setSource(src) {
   if (src === S.source) return;
   S.source = src;
   set({ source: src });
-  resetShowData('wit'); resetShowData('idx');
-  $('#showWorkflow').hidden = true;
-  $('#mainResults').hidden = false;
   setMainFb('');
   renderSource();
-  renderMainResults();
-  renderReview();
+  const q = $('#mainQuery');
+  if (q) {
+    q.value = src === 'wit' ? (S.wit.query || '') : (S.idx.tm.q || S.idx.query || '');
+  }
+  renderAll();
   checkDest();
-  const q = $('#mainQuery'); if (q) q.focus();
+  if (q && !hasActiveShow()) q.focus();
 }
 function hasActiveShow() {
   return S.source === 'wit' ? !!S.wit.anime : !!S.idx.show;
 }
 function resetShowData(src) {
   if (src === 'wit') {
-    Object.assign(S.wit, { anime: null, opening: null, eps: [], sel: new Set(), spec: '', specNote: null, last: null, selTouched: false });
+    Object.assign(S.wit, { anime: null, opening: null, eps: [], sel: new Set(), spec: '', specNote: null, last: null, selTouched: false, related: null, relatedLoading: false, relatedToken: (S.wit.relatedToken || 0) + 1 });
     S.wit.url = '';
   } else {
     Object.assign(S.idx, { phase: 'idle', cands: [], cand: null, show: null, scope: null, versions: [], vid: null,
@@ -222,6 +274,25 @@ function updateMainSearchButton() {
     : (S.idx.tm.phase === 'searching' || !!(S.helper && S.helper.running && S.helper.kind !== 'langs'));
   btn.disabled = busy;
   btn.innerHTML = busy ? '<span class="spinner"></span>Searching' : `${icon('search', 'sm')}Search`;
+  const clear = $('#mainClearSearch'); if (clear) clear.hidden = !($('#mainQuery')?.value || '').trim();
+  const results = $('#mainResults'); if (results) results.setAttribute('aria-busy', String(busy));
+  const status = $('#mainSearchStatus');
+  if (status) {
+    const W = S.wit, tm = S.idx.tm, helperBusy = !!(S.helper && S.helper.running && S.helper.kind !== 'langs');
+    let message = '';
+    if (S.source === 'wit') {
+      if (W.phase === 'searching') message = `Searching WitAnime for ${W.query}`;
+      else if (W.phase === 'results') message = `${W.results.length} results found for ${W.query}`;
+      else if (W.phase === 'none') message = `No results found for ${W.query}`;
+      else if (W.phase === 'failed') message = `Search failed: ${W.error}`;
+    } else {
+      if (helperBusy || tm.phase === 'searching') message = 'Searching 111477 and TMDB';
+      else if (!tm.ref && tm.phase === 'results') message = `${tm.results.length} title results found`;
+      else if (tm.phase === 'none' || S.idx.phase === 'none') message = 'No matching titles found';
+      else if (S.idx.phase === 'failed' || S.idx.error) message = `Search failed: ${S.idx.error}`;
+    }
+    status.textContent = message;
+  }
 }
 
 // ---------------------------------------------------------------------------------------- poster caching
@@ -279,7 +350,7 @@ function setWitUrl(url) {
 }
 function witCardHtml(c, i) {
   const W = S.wit, busy = W.opening === c.slug;
-  return `<button class="acard${busy ? ' busy' : ''}" data-act="witcard" data-i="${i}" ${W.opening ? 'disabled' : ''} title="${esc(c.title)}">
+  return `<button class="acard${busy ? ' busy' : ''}" data-act="witcard" data-i="${i}" aria-label="Select ${esc(c.title)}${c.year ? `, ${esc(c.year)}` : ''}" ${W.opening ? 'disabled' : ''} title="${esc(c.title)}">
     <span class="poster"><span class="ph">${icon('film', 'xl')}</span>${c.poster ? `<img data-remote="${esc(c.poster)}" alt="">` : ''}${c.type ? `<span class="badge">${esc(c.type)}</span>` : ''}${busy ? '<span class="wait"><span class="spinner lg"></span></span>' : ''}</span>
     <span class="ttl">${esc(c.title)}</span>
     <span class="meta">${c.year ? `<span>${esc(c.year)}</span>` : ''}${c.rating ? `<span class="rate">${icon('star', 'sm')}${esc(c.rating)}</span>` : ''}</span></button>`;
@@ -404,7 +475,7 @@ async function witPick(i) {
 const CATS = [['auto', 'Auto (all categories)'], ['tvs', 'TV series'], ['kdrama', 'Korean drama'], ['asiandrama', 'Asian drama'], ['movies', 'Movies'], ['misc', 'Other']];
 const tmdbMeta = c => `${c.year ? `<span class="meta-year">${icon('calendar', 'sm')}${esc(c.year)}</span>` : ''}${c.rating ? `<span class="rate meta-rating">${icon('star', 'sm')}${esc(c.rating)}</span>` : ''}`;
 function tmdbCardHtml(c, i) {
-  return `<button class="acard" data-act="tmdbcard" data-i="${i}" title="${esc(c.title)}">
+  return `<button class="acard" data-act="tmdbcard" data-i="${i}" aria-label="Select ${esc(c.title)}${c.year ? `, ${esc(c.year)}` : ''}, ${esc(c.type_label || c.media_type || 'title')}" title="${esc(c.title)}">
     <span class="poster"><span class="ph">${icon(c.media_type === 'movie' ? 'film' : 'tv', 'xl')}</span>${c.poster ? `<img data-remote="${esc(c.poster)}" data-kind="tmdb" alt="">` : ''}<span class="badge">${esc(c.type_label)}</span></span>
     <span class="ttl">${esc(c.title)}</span>
     ${c.original_title ? `<span class="orig" dir="auto">${esc(c.original_title)}</span>` : ''}
@@ -424,7 +495,7 @@ function tmdbSelectedHtml(c) {
 const scoreCls = n => n >= 90 ? 'ok' : n >= 75 ? 'accent' : 'warn';
 function matchRowHtml(c, i, I) {
   const tmdb = !!I.tm.ref, sub = [c.how, c.files ? plural(c.files, 'file') : ''].filter(Boolean).join(' · ');
-  return `<button class="result" role="radio" aria-checked="${I.cand === i}" data-act="cand" data-i="${i}"><span class="radio"></span>
+  return `<button type="button" class="result" role="radio" tabindex="${I.cand === i ? 0 : -1}" aria-label="Select show folder ${esc(c.name)}${c.files ? `, ${c.files} files` : ''}" aria-checked="${I.cand === i}" data-act="cand" data-i="${i}"><span class="radio"></span>
     <span class="rname"><b title="${esc(c.name)}">${esc(c.name)}</b>${tmdb && sub ? `<small>${esc(sub)}</small>` : ''}</span>
     ${tmdb ? `<span class="pill">${esc(c.kind || 'Folder')}${c.ext ? ' .' + esc(c.ext) : ''}${c.size_label ? ' · ' + esc(c.size_label) : ''}</span>` : ''}
     ${tmdb && c.year ? `<span class="pill">${esc(c.year)}</span>` : ''}
@@ -459,7 +530,7 @@ function renderIdxResults(box) {
     const head = tm.ref ? tmdbSelectedHtml(tm.ref) : '';
     const skipped = tm.skipped && tm.skipped.length ? `<div class="muted small" style="margin:4px 2px 8px">Skipped: ${esc(tm.skipped.join(' · '))}</div>` : '';
     box.innerHTML = `${head}${skipped}<div class="muted small" style="margin:0 2px 8px">${plural(I.cands.length, 'match', 'matches')} found. Pick the right one:</div>
-      <div class="panel results" role="radiogroup" aria-label="Search results">${I.cands.map((c, i) => matchRowHtml(c, i, I)).join('')}</div>
+      <div class="panel results" id="candidateRadioGroup" role="radiogroup" aria-label="Matching show folders">${I.cands.map((c, i) => matchRowHtml(c, i, I)).join('')}</div>
       <div style="margin-top:12px"><button class="btn primary" data-act="canduse" ${I.cand === null ? 'disabled' : ''}>Use this show</button></div>`;
     if (head) loadPosters();
     return;
@@ -559,6 +630,19 @@ async function loadShow(url) {
 // ---------------------------------------------------------------------------------------- TMDB collections & recommendations
 function renderTmdbRelated() {
   const box = $('#tmdbRelatedSection'); if (!box) return;
+  if (S.source === 'wit' && S.wit.anime) {
+    const W = S.wit, items = (W.related && W.related.items) || [];
+    if (W.relatedLoading) {
+      box.hidden = false;
+      box.innerHTML = `<div class="panel loading related-loading"><span class="spinner"></span><span class="muted small">Finding recommendations…</span></div>`;
+      return;
+    }
+    if (!items.length) { box.hidden = true; box.innerHTML = ''; return; }
+    box.hidden = false;
+    box.innerHTML = `<section class="panel related-panel"><div class="related-head"><div><div class="related-kicker">${icon('sparkles','sm')} WITANIME PICKS</div><h3>You may also like</h3><p class="muted small">Recommendations for this anime, matched through TMDB. Choose one to search for it on WitAnime.</p></div><div class="related-arrows"><button class="btn icon sm" data-act="recscroll" data-track="witRecTrack" data-dir="-1" aria-label="Scroll recommendations left" title="Scroll left">${icon('chevron-left','sm')}</button><button class="btn icon sm" data-act="recscroll" data-track="witRecTrack" data-dir="1" aria-label="Scroll recommendations right" title="Scroll right">${icon('chevron-right','sm')}</button></div></div><div class="recommendation-track" id="witRecTrack" role="region" aria-label="WitAnime recommendations">${items.slice(0,4).map((m,i)=>`<article class="recommendation-card"><button class="recommendation-poster" data-act="witrecommendopen" data-i="${i}" aria-label="Search WitAnime for ${esc(m.title)}"><span class="poster-ph">${icon('tv','lg')}</span>${m.poster?`<img data-remote="${esc(m.poster)}" data-kind="tmdb" alt="Poster for ${esc(m.title)}">`:''}</button><b title="${esc(m.title)}">${esc(m.title)}</b><div class="meta">${m.year?`<span class="meta-year">${icon('calendar','sm')}${m.year}</span>`:''}${m.rating?`<span class="meta-rating">${icon('star','sm')}${m.rating}</span>`:''}</div><button class="btn ghost sm" data-act="witrecommendopen" data-i="${i}">Search on WitAnime</button></article>`).join('')}</div></section>`;
+    loadPosters();
+    return;
+  }
   const I = S.idx, ref = I.tm.ref || {}, rel = I.tm.related;
   if (S.source !== 'idx' || !I.show || !ref.tmdb_id) { box.hidden = true; box.innerHTML = ''; return; }
   if (I.tm.relatedLoading) { box.hidden = false; box.innerHTML = `<div class="panel loading"><span class="spinner"></span><span class="muted small">Loading TMDB ${ref.media_type === 'movie' ? 'collection' : 'recommendations'}…</span></div>`; return; }
@@ -569,14 +653,45 @@ function renderTmdbRelated() {
     const chosen = new Set(I.tm.collectionSelected || [String(ref.tmdb_id)]);
     const shown = I.tm.collectionOnly ? movies.filter(m => chosen.has(String(m.id))) : movies;
     box.hidden = false;
-    box.innerHTML = `<section class="panel related-panel"><div class="related-head"><div><div class="related-kicker">${icon('film','sm')} MOVIE COLLECTION</div><h3>${esc(rel.name || 'Collection')}</h3><p class="muted small">Choose which films you want to keep visible. The current movie is marked.</p></div><div class="related-controls"><button class="btn sm ${!I.tm.collectionOnly ? 'primary' : ''}" data-act="collectionall">All films</button><button class="btn sm ${I.tm.collectionOnly ? 'primary' : ''}" data-act="collectionselected">Selected (${chosen.size})</button></div></div><div class="related-grid">${shown.map(m => `<article class="related-card ${String(m.id)===String(ref.tmdb_id)?'current':''}"><label class="related-check"><input type="checkbox" data-act-change="collectiontoggle" data-id="${m.id}" ${chosen.has(String(m.id))?'checked':''}><span>Include</span></label><button class="related-poster" data-act="relatedopen" data-i="${movies.findIndex(x=>String(x.id)===String(m.id))}"><span class="poster-ph">${icon('film','lg')}</span>${m.poster?`<img data-remote="${esc(m.poster)}" data-kind="tmdb" alt="">`:''}${String(m.id)===String(ref.tmdb_id)?'<span class="current-badge">Selected movie</span>':''}</button><b>${esc(m.title)}</b><div class="meta">${m.year?`<span class="meta-year">${icon('calendar','sm')}${m.year}</span>`:''}${m.rating?`<span class="meta-rating">${icon('star','sm')}${m.rating}</span>`:''}</div><button class="btn ghost sm" data-act="relatedopen" data-i="${movies.findIndex(x=>String(x.id)===String(m.id))}">Open movie</button></article>`).join('') || '<p class="muted small">No selected films to show.</p>'}</div></section>`;
+    box.innerHTML = `<section class="panel related-panel"><div class="related-head"><div><div class="related-kicker">${icon('film','sm')} MOVIE COLLECTION</div><h3>${esc(rel.name || 'Collection')}</h3><p class="muted small">Choose which films you want to keep visible. The current movie is marked.</p></div><div class="related-controls"><button class="btn sm ${!I.tm.collectionOnly ? 'primary' : ''}" data-act="collectionall">All films</button><button class="btn sm ${I.tm.collectionOnly ? 'primary' : ''}" data-act="collectionselected">Selected (${chosen.size})</button></div></div><div class="related-grid">${shown.map(m => `<article class="related-card ${String(m.id)===String(ref.tmdb_id)?'current':''}"><label class="related-check"><input type="checkbox" data-act-change="collectiontoggle" data-id="${m.id}" ${chosen.has(String(m.id))?'checked':''}><span>Include</span></label><button class="related-poster" data-act="relatedopen" data-i="${movies.findIndex(x=>String(x.id)===String(m.id))}"><span class="poster-ph">${icon('film','lg')}</span>${m.poster?`<img data-remote="${esc(m.poster)}" data-kind="tmdb" alt="Poster for ${esc(m.title)}">`:''}${String(m.id)===String(ref.tmdb_id)?'<span class="current-badge">Selected movie</span>':''}</button><b>${esc(m.title)}</b><div class="meta">${m.year?`<span class="meta-year">${icon('calendar','sm')}${m.year}</span>`:''}${m.rating?`<span class="meta-rating">${icon('star','sm')}${m.rating}</span>`:''}</div><button class="btn ghost sm" data-act="relatedopen" data-i="${movies.findIndex(x=>String(x.id)===String(m.id))}">Open movie</button></article>`).join('') || '<p class="muted small">No selected films to show.</p>'}</div></section>`;
   } else {
     const items = rel.items || [];
     if (!items.length) { box.hidden = true; box.innerHTML = ''; return; }
     box.hidden = false;
-    box.innerHTML = `<section class="panel related-panel"><div class="related-head"><div><div class="related-kicker">${icon('sparkles','sm')} TMDB PICKS</div><h3>Recommendations</h3><p class="muted small">Top ${items.length} recommendations based on this series.</p></div></div><div class="related-grid">${items.slice(0,4).map((m,i)=>`<article class="related-card"><button class="related-poster" data-act="recommendopen" data-i="${i}"><span class="poster-ph">${icon('tv','lg')}</span>${m.poster?`<img data-remote="${esc(m.poster)}" data-kind="tmdb" alt="">`:''}</button><b>${esc(m.title)}</b><div class="meta">${m.year?`<span class="meta-year">${icon('calendar','sm')}${m.year}</span>`:''}${m.rating?`<span class="meta-rating">${icon('star','sm')}${m.rating}</span>`:''}</div><button class="btn ghost sm" data-act="recommendopen" data-i="${i}">Explore</button></article>`).join('')}</div></section>`;
+    box.innerHTML = `<section class="panel related-panel"><div class="related-head"><div><div class="related-kicker">${icon('sparkles','sm')} TMDB PICKS</div><h3>Recommendations</h3><p class="muted small">Top ${items.length} recommendations based on this series.</p></div><div class="related-arrows"><button class="btn icon sm" data-act="recscroll" data-track="tmdbRecTrack" data-dir="-1" aria-label="Scroll recommendations left">${icon('chevron-left','sm')}</button><button class="btn icon sm" data-act="recscroll" data-track="tmdbRecTrack" data-dir="1" aria-label="Scroll recommendations right">${icon('chevron-right','sm')}</button></div></div><div class="recommendation-track" id="tmdbRecTrack" role="region" aria-label="TMDB recommendations">${items.slice(0,4).map((m,i)=>`<article class="recommendation-card"><button class="recommendation-poster" data-act="recommendopen" data-i="${i}" aria-label="Explore ${esc(m.title)}"><span class="poster-ph">${icon('tv','lg')}</span>${m.poster?`<img data-remote="${esc(m.poster)}" data-kind="tmdb" alt="Poster for ${esc(m.title)}">`:''}</button><b title="${esc(m.title)}">${esc(m.title)}</b><div class="meta">${m.year?`<span class="meta-year">${icon('calendar','sm')}${m.year}</span>`:''}${m.rating?`<span class="meta-rating">${icon('star','sm')}${m.rating}</span>`:''}</div><button class="btn ghost sm" data-act="recommendopen" data-i="${i}">Explore</button></article>`).join('')}</div></section>`;
   }
   loadPosters();
+}
+function normalizeRecommendationTitle(value) {
+  return String(value || '').toLocaleLowerCase().normalize('NFKD').replace(/[\p{M}]/gu, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+/g, ' ');
+}
+function titleSimilarity(a, b) {
+  const x = normalizeRecommendationTitle(a), y = normalizeRecommendationTitle(b);
+  if (!x || !y) return 0;
+  if (x === y) return 1;
+  if (x.includes(y) || y.includes(x)) return Math.min(x.length, y.length) / Math.max(x.length, y.length) * 0.25 + 0.7;
+  const xs = new Set(x.split(' ')), ys = new Set(y.split(' '));
+  const overlap = [...xs].filter(t => ys.has(t)).length;
+  return (2 * overlap) / (xs.size + ys.size);
+}
+async function loadWitTmdbRecommendations(anime) {
+  const W = S.wit, title = anime && anime.title;
+  if (!title) return;
+  const token = (W.relatedToken || 0) + 1; W.relatedToken = token;
+  W.related = null; W.relatedLoading = true; renderTmdbRelated();
+  try {
+    const search = await call('tmdb_search', title);
+    if (token !== W.relatedToken || S.wit.anime !== anime) return;
+    if (!search || !search.ok) { W.relatedLoading = false; renderTmdbRelated(); return; }
+    const candidates = (search.results || []).filter(x => x.media_type === 'tv');
+    candidates.sort((a,b) => titleSimilarity(b.title, title) - titleSimilarity(a.title, title) || (b.popularity || 0) - (a.popularity || 0));
+    const best = candidates[0];
+    if (!best || titleSimilarity(best.title, title) < 0.48) { W.relatedLoading = false; renderTmdbRelated(); return; }
+    const response = await call('tmdb_related', 'tv', best.id, null);
+    if (token !== W.relatedToken || S.wit.anime !== anime) return;
+    W.related = response && response.ok ? { items: response.items || [], matchedTitle: best.title } : null;
+  } catch (_) { W.related = null; }
+  if (token === W.relatedToken) { W.relatedLoading = false; renderTmdbRelated(); }
 }
 async function loadTmdbRelated() {
   const I=S.idx, ref=I.tm.ref; if (!ref || !ref.tmdb_id) return;
@@ -659,6 +774,7 @@ async function onShowSelected(source) {
     renderStorageAndEpisodes();
     autoSelectNextBatch();
     renderReview();
+    loadWitTmdbRecommendations(S.wit.anime);
   } else {
     renderIdxControls();
     await fetchShowHistory();
@@ -800,7 +916,7 @@ function renderStorageAndEpisodes() {
     bar.innerHTML = `
       <div class="storage-stats-group">
         <span class="storage-stat-pill" title="Episodes currently saved on your computer"><span class="stat-dot on-disk"></span><b>${counts.onDisk}</b> on disk</span>
-        <span class="storage-stat-pill" title="Episodes downloaded previously (watched and deleted from disk)"><span class="stat-dot downloaded"></span><b>${counts.downloaded}</b> watched / history</span>
+        <span class="storage-stat-pill" title="Episodes downloaded previously (watched and deleted from disk)"><span class="stat-dot downloaded"></span><b>${counts.downloaded}</b> in history</span>
         <span class="storage-stat-pill" title="Episodes not yet downloaded"><span class="stat-dot unseen"></span><b>${counts.unseen}</b> remaining</span>
         ${S.history.loading ? '<span class="muted small">Checking your files...</span>' : ''}
       </div>
@@ -840,11 +956,14 @@ function renderStorageAndEpisodes() {
       let tip = S.source === 'wit' ? `Episode ${it.num}` : `${multi ? 'S' + it.season + ' ' : ''}Episode ${it.num}`;
       if (it.title) tip += ` - ${it.title}`;
       if (it.onDisk) tip += ' (Saved on disk)';
-      else if (it.downloaded) tip += ' (Downloaded previously - watched & deleted)';
+      else if (it.downloaded) tip += ' (Downloaded previously; file may have been deleted)';
       else tip += ' (Not yet downloaded)';
       if (!it.avail) tip += ' - not available in this version';
       const text = S.source === 'idx' && S.idx.movie ? 'Movie' : pad2(it.num);
-      return `<button class="${cls}" data-act="epchip" data-k="${esc(it.key)}" data-num="${it.num}" aria-pressed="${selected}" ${it.avail ? '' : 'disabled'} title="${esc(tip)}">${text}</button>`;
+      const stateText = it.onDisk ? 'already on disk' : it.downloaded ? 'downloaded previously; file may be missing' : it.avail ? 'not downloaded yet' : 'unavailable in this version';
+      const seasonText = S.source === 'idx' && multi ? `Season ${it.season}, ` : '';
+      const accessibleName = `${seasonText}episode ${it.num}, ${stateText}, ${selected ? 'selected' : 'not selected'}`;
+      return `<button type="button" class="${cls}" data-act="epchip" data-k="${esc(it.key)}" data-num="${it.num}" aria-pressed="${selected}" aria-label="${esc(accessibleName)}" ${it.avail ? '' : 'disabled'} title="${esc(tip)}">${text}</button>`;
     }).join('')}</div>`;
   }).join('');
   box.innerHTML = `
@@ -861,6 +980,13 @@ function renderStorageAndEpisodes() {
         <button class="btn sm ghost danger" data-act="resethistory" title="Clear download history for this show">Reset History</button>
       </div>
       <div class="feedback info" id="epRangeFb" style="display:none;margin:6px 16px 0"></div>
+      <div class="episode-legend" role="group" aria-label="Episode status legend">
+        <span><i class="ep-legend-chip selected" aria-hidden="true"></i>Selected</span>
+        <span><i class="ep-legend-chip on-disk" aria-hidden="true"></i>Already on disk</span>
+        <span><i class="ep-legend-chip downloaded" aria-hidden="true"></i>Downloaded previously</span>
+        <span><i class="ep-legend-chip unseen" aria-hidden="true"></i>Not downloaded</span>
+        <span><i class="ep-legend-chip unavailable" aria-hidden="true"></i>Unavailable</span>
+      </div>
       <div class="eps-wrap">${chips}</div>
     </div>`;
   setRangeNote(note);
@@ -1147,7 +1273,7 @@ function showSeasonControl() {
   if (!opts.length) return '';
   if (opts.length === 1) return `<span class="pill">${esc(opts[0][1])}</span>`;
   const cur = String(I.scope);
-  if (opts.length <= 6) return `<div class="seg" role="radiogroup" aria-label="Season">${opts.map(([v, l]) => `<button role="radio" aria-checked="${String(v) === cur}" data-act="scope" data-v="${v}">${esc(l)}</button>`).join('')}</div>`;
+  if (opts.length <= 6) return `<div class="seg" id="seasonRadioGroup" role="radiogroup" aria-label="Season">${opts.map(([v, l]) => { const on = String(v) === cur; return `<button type="button" role="radio" tabindex="${on ? 0 : -1}" aria-checked="${on}" data-act="scope" data-v="${v}">${esc(l)}</button>`; }).join('')}</div>`;
   return `<select class="select" style="width:220px" data-act-change="scope" aria-label="Season">${opts.map(([v, l]) => `<option value="${v}" ${String(v) === cur ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
 }
 function langChip(v) {
@@ -1164,9 +1290,9 @@ function renderVersions() {
     box.innerHTML = `<div class="panel empty"><div class="ico">${icon('film', 'lg')}</div><h3>No versions found</h3><p>This season has no downloadable video files recognized.</p></div>`;
     return;
   }
-  box.innerHTML = `<div class="panel vtable"><div class="vhead"><span></span><span>Version</span><span>Audio</span><span>Episodes</span><span>Size</span></div><div class="vbody" role="radiogroup" aria-label="Release version">${I.versions.map(v => {
-    const res = v.resolution ? v.resolution + 'p' : 'Unknown', det = [v.codec, v.container, v.group].filter(Boolean).join(' · ');
-    return `<button class="vrow" role="radio" aria-checked="${I.vid === v.id}" data-act="version" data-id="${esc(v.id)}"><span class="radio"></span>
+  box.innerHTML = `<div class="panel vtable"><div class="vhead"><span></span><span>Version</span><span>Audio</span><span>Episodes</span><span>Size</span></div><div class="vbody" id="releaseVersionRadioGroup" role="radiogroup" aria-label="Release version">${I.versions.map(v => {
+    const res = v.resolution ? v.resolution + 'p' : 'Unknown', det = [v.codec, v.container, v.group].filter(Boolean).join(' · '), checked = I.vid === v.id;
+    return `<button type="button" class="vrow" role="radio" tabindex="${checked ? 0 : -1}" aria-label="Select ${res} release ${esc(v.source || '')}" aria-checked="${checked}" data-act="version" data-id="${esc(v.id)}"><span class="radio"></span>
       <span class="vmain"><span class="l1"><span class="res">${res}</span> ${esc(v.source || '')}</span><span class="l2">${esc(det) || '&nbsp;'}</span></span>
       <span class="vcell" data-lang="${esc(v.id)}">${langChip(v)}</span>
       <span class="vcell"><div class="l1">${v.episodes} of ${I.total}</div><div class="l2">${v.complete ? 'All episodes' : `<span style="color:var(--warn)">Incomplete</span> &middot; ${esc(v.coverage)}`}</div></span>
@@ -1306,6 +1432,7 @@ function idxDest() {
   return joinPath(folder, `Season ${pad2(season)}`);
 }
 function readiness() {
+  if (S.downloadActionPending) return { ok: false, text: 'Your download request is being submitted. Please wait.' };
   if (S.job && S.job.status === 'running') return { ok: false, text: 'A download is currently in progress.', link: true };
   const dc = S.destCheck[S.source];
   if (S.source === 'wit') {
@@ -1352,10 +1479,12 @@ function renderReview() {
     why.className = 'why ' + (rd.ok ? 'ready' : '');
     why.innerHTML = rd.ok ? icon('circle-check', 'sm') + ' ' + rd.text : esc(rd.text) + (rd.link ? ' <button class="btn ghost sm" data-act="nav" data-to="downloads">View</button>' : '');
   }
-  if (btn) btn.disabled = !rd.ok;
-  if (qbtn) qbtn.disabled = !rd.ok;
+  if (btn) btn.disabled = !rd.ok || S.downloadActionPending;
+  if (qbtn) qbtn.disabled = !rd.ok || S.downloadActionPending;
   const lo = S.source === 'wit' ? S.st.links_only : S.st.idx_links_only;
-  const lbl = $('#startLbl'); if (lbl) lbl.textContent = lo ? 'Collect Links' : 'Start Download';
+  const lbl = $('#startLbl'); if (lbl) lbl.textContent = S.downloadActionPending && S.downloadActionMode === 'start' ? (lo ? 'Collecting…' : 'Starting…') : (lo ? 'Collect Links' : 'Start Download');
+  const qlbl = qbtn && qbtn.querySelector('span');
+  if (qlbl) qlbl.textContent = S.downloadActionPending && S.downloadActionMode === 'queue' ? 'Adding…' : 'Add to Queue';
 }
 function renderAll() {
   renderSource();
@@ -1377,67 +1506,78 @@ function renderAll() {
 
 // ---------------------------------------------------------------------------------------- START & QUEUE
 async function startDownload() {
-  const btn = $('#startBtn'); if (!btn || btn.disabled) return;
-  btn.disabled = true;
-  let r, src = S.source;
-  if (src === 'wit') {
-    const c = witCheck();
-    const selArr = Array.from(S.wit.sel || []).sort((a, b) => a - b);
-    if (!selArr.length) { toast('Please select at least one episode to download.', 'err'); renderReview(); return; }
-    const o = { url: c.url, mode: 'range', start: selArr[0], end: selArr[selArr.length - 1], episodes: selArr,
-      quality: S.st.quality || 'FHD', allow_lower: S.st.allow_lower, servers: S.st.server_checks,
-      title: witTitle(), priority: S.st.server_priority, parallel: S.st.parallel, browser: S.st.browser,
-      unzip: S.st.unzip, keep_zip: S.st.keep_zip, links_only: S.st.links_only, detailed: S.st.detailed,
-      show_browser: S.st.show_browser, dir: S.st.dir };
-    set({ url: c.url });
-    S.lastStart = { src, o }; r = await call('wit_start', o);
-  } else {
-    const o = { version_id: S.idx.vid, keys: [...S.idx.sel], dir: S.st.dir_idx, naming: namingValue(),
-      layout: S.st.idx_layout, links_only: S.st.idx_links_only, detailed: S.st.detailed,
-      browser: S.st.browser, show_browser: S.st.show_browser, sub_langs: [...(S.idx.subLangs || [])] };
-    S.lastStart = { src, o }; r = await call('idx_start', o);
-    if (!r.ok && r.code === 'low_space') {
-      const yes = await confirmDialog({ title: 'Not enough free space', message: `${r.error} Download episodes in order and stop when the disk is full?`, ok: 'Download anyway' });
-      if (yes) { o.accept_low_space = true; S.lastStart = { src, o }; r = await call('idx_start', o); }
-      else { renderReview(); return; }
+  if (S.downloadActionPending) return;
+  const btn = $('#startBtn');
+  if (!btn || btn.disabled) return;
+  S.downloadActionPending = true; S.downloadActionMode = 'start'; renderReview();
+  try {
+    let r, src = S.source;
+    if (src === 'wit') {
+      const c = witCheck();
+      const selArr = Array.from(S.wit.sel || []).sort((a, b) => a - b);
+      if (!selArr.length) { toast('Please select at least one episode to download.', 'err'); return; }
+      const o = { url: c.url, mode: 'range', start: selArr[0], end: selArr[selArr.length - 1], episodes: selArr,
+        quality: S.st.quality || 'FHD', allow_lower: S.st.allow_lower, servers: S.st.server_checks,
+        title: witTitle(), priority: S.st.server_priority, parallel: S.st.parallel, browser: S.st.browser,
+        unzip: S.st.unzip, keep_zip: S.st.keep_zip, links_only: S.st.links_only, detailed: S.st.detailed,
+        show_browser: S.st.show_browser, dir: S.st.dir, poster_url: S.wit.anime ? S.wit.anime.poster : '' };
+      set({ url: c.url });
+      S.lastStart = { src, o }; r = await call('wit_start', o);
+    } else {
+      const o = { version_id: S.idx.vid, keys: [...S.idx.sel], dir: S.st.dir_idx, naming: namingValue(),
+        layout: S.st.idx_layout, links_only: S.st.idx_links_only, detailed: S.st.detailed,
+        browser: S.st.browser, show_browser: S.st.show_browser, sub_langs: [...(S.idx.subLangs || [])],
+        poster_url: S.idx.tm.ref ? S.idx.tm.ref.poster : '', media_type: S.idx.show && S.idx.show.movie_mode ? 'movie' : 'tv' };
+      S.lastStart = { src, o }; r = await call('idx_start', o);
+      if (r && !r.ok && r.code === 'low_space') {
+        const yes = await confirmDialog({ title: 'Not enough free space', message: `${r.error} Download episodes in order and stop when the disk is full?`, ok: 'Download anyway' });
+        if (yes) { o.accept_low_space = true; S.lastStart = { src, o }; r = await call('idx_start', o); }
+        else return;
+      }
     }
+    if (!r || !r.ok) { toast((r && r.error) || 'Could not start.', 'err', 7000); return; }
+    S.logSeq = 0; S.logText = ''; S.jobStarted = null; S.openWhy.clear();
+    await pollNow(); go('downloads');
+  } catch (e) {
+    toast('Could not start the download: ' + (e && e.message || e), 'err', 7000);
+  } finally {
+    S.downloadActionPending = false; S.downloadActionMode = ''; renderReview();
   }
-  if (!r.ok) {
-    toast(r.error || 'Could not start.', 'err', 7000);
-    renderReview(); return;
-  }
-  S.logSeq = 0; S.logText = ''; S.jobStarted = null; S.openWhy.clear();
-  await pollNow(); go('downloads');
 }
 async function addToQueue() {
+  if (S.downloadActionPending) return;
   const rd = readiness();
   if (!rd.ok) { toast(rd.text.replace(/<[^>]+>/g, ''), 'err'); return; }
-  let r, src = S.source;
-  if (src === 'wit') {
-    const c = witCheck();
-    const selArr = Array.from(S.wit.sel || []).sort((a, b) => a - b);
-    if (!selArr.length) { toast('Please select at least one episode to queue.', 'err'); return; }
-    const o = { url: c.url, slug: (S.wit.anime && S.wit.anime.slug) || c.slug, mode: 'range',
-      start: selArr[0], end: selArr[selArr.length - 1], episodes: selArr, quality: S.st.quality || 'FHD',
-      allow_lower: S.st.allow_lower, servers: S.st.server_checks, title: witTitle(), priority: S.st.server_priority,
-      parallel: S.st.parallel, browser: S.st.browser, unzip: S.st.unzip, keep_zip: S.st.keep_zip,
-      links_only: S.st.links_only, detailed: S.st.detailed, show_browser: S.st.show_browser, dir: S.st.dir,
-      poster_url: S.wit.anime ? S.wit.anime.poster : '' };
-    r = await call('queue_add_wit', o);
-  } else {
-    const o = { version_id: S.idx.vid, keys: [...S.idx.sel], dir: S.st.dir_idx, naming: namingValue(),
-      layout: S.st.idx_layout, links_only: S.st.idx_links_only, detailed: S.st.detailed, browser: S.st.browser,
-      show_browser: S.st.show_browser, sub_langs: [...(S.idx.subLangs || [])],
-      poster_url: S.idx.tm.ref ? S.idx.tm.ref.poster : '' };
-    r = await call('queue_add_idx', o);
-  }
-  if (!r.ok) {
-    toast(r.error || 'Could not add to queue.', 'err');
-  } else {
+  S.downloadActionPending = true; S.downloadActionMode = 'queue'; renderReview();
+  try {
+    let r, src = S.source;
+    if (src === 'wit') {
+      const c = witCheck();
+      const selArr = Array.from(S.wit.sel || []).sort((a, b) => a - b);
+      if (!selArr.length) { toast('Please select at least one episode to queue.', 'err'); return; }
+      const o = { url: c.url, slug: (S.wit.anime && S.wit.anime.slug) || c.slug, mode: 'range',
+        start: selArr[0], end: selArr[selArr.length - 1], episodes: selArr, quality: S.st.quality || 'FHD',
+        allow_lower: S.st.allow_lower, servers: S.st.server_checks, title: witTitle(), priority: S.st.server_priority,
+        parallel: S.st.parallel, browser: S.st.browser, unzip: S.st.unzip, keep_zip: S.st.keep_zip,
+        links_only: S.st.links_only, detailed: S.st.detailed, show_browser: S.st.show_browser, dir: S.st.dir,
+        poster_url: S.wit.anime ? S.wit.anime.poster : '' };
+      r = await call('queue_add_wit', o);
+    } else {
+      const o = { version_id: S.idx.vid, keys: [...S.idx.sel], dir: S.st.dir_idx, naming: namingValue(),
+        layout: S.st.idx_layout, links_only: S.st.idx_links_only, detailed: S.st.detailed, browser: S.st.browser,
+        show_browser: S.st.show_browser, sub_langs: [...(S.idx.subLangs || [])],
+        poster_url: S.idx.tm.ref ? S.idx.tm.ref.poster : '' };
+      r = await call('queue_add_idx', o);
+    }
+    if (!r || !r.ok) { toast((r && r.error) || 'Could not add to queue.', 'err'); return; }
     toast('Added to download queue!', 'ok', 3500);
     const q = await call('queue_list');
-    if (q.ok) S.queue = q.items || [];
+    if (q && q.ok) S.queue = q.items || [];
     updateDot();
+  } catch (e) {
+    toast('Could not add to queue: ' + (e && e.message || e), 'err');
+  } finally {
+    S.downloadActionPending = false; S.downloadActionMode = ''; renderReview();
   }
 }
 async function retryLast() {
@@ -1449,8 +1589,14 @@ async function retryLast() {
 }
 async function renderQueue() {
   const box = $('#queuePage');
+  if (!box) return;
+  const scroll = box.closest('.scroll');
+  const scrollTop = scroll ? scroll.scrollTop : 0;
+  const active = document.activeElement;
+  const focusInfo = active && active.dataset ? { act: active.dataset.act, id: active.dataset.id, dir: active.dataset.dir } : null;
   const r = await call('queue_list');
-  if (r.ok) S.queue = r.items || [];
+  const loadError = !r || r.ok !== true;
+  if (!loadError) S.queue = r.items || [];
   updateDot();
   const items = S.queue || [];
   const failedN = items.filter(x => x.status === 'failed').length;
@@ -1477,35 +1623,40 @@ async function renderQueue() {
           <tbody>
             ${items.map((item, idx) => {
               const pillCls = { pending: '', running: 'accent', completed: 'ok', failed: 'err', paused: 'warn', cancelled: '' }[item.status] || '';
-              const prog = item.progress || 0;
+              const statusLabel = { pending: 'Waiting', running: 'Downloading', completed: 'Completed', failed: 'Failed', paused: 'Paused', cancelled: 'Cancelled' }[item.status] || 'Waiting';
+              const prog = Math.max(0, Math.min(100, Number(item.progress) || 0));
               const isRun = item.status === 'running', isP = item.status === 'pending', isFail = item.status === 'failed';
               return `<tr>
-                <td class="mono small">${idx + 1}</td>
-                <td>
+                <td data-label="#" class="mono small">${idx + 1}</td>
+                <td data-label="Show / Title">
                   <div style="font-weight:600">${esc(item.title)}</div>
                   <div class="muted small">${esc(item.subtitle || '')}</div>
                 </td>
-                <td><span class="source-badge ${esc(item.source)}">${esc(item.source === 'wit' ? 'WitAnime' : '111477')}</span></td>
-                <td><span class="pill ${pillCls}">${esc(item.status)}</span></td>
-                <td style="min-width:110px">
-                  <div class="bar sm"><i style="width:${prog}%"></i></div>
+                <td data-label="Source"><span class="source-badge ${esc(item.source)}">${esc(item.source === 'wit' ? 'WitAnime' : '111477')}</span></td>
+                <td data-label="Status"><span class="pill ${pillCls}">${statusLabel}</span></td>
+                <td data-label="Progress" style="min-width:110px">
+                  <div class="bar sm" role="progressbar" aria-label="Download progress for ${esc(item.title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${prog}"><i style="width:${prog}%"></i></div>
                   <div class="muted small" style="margin-top:2px">${prog}%</div>
                 </td>
-                <td>
-                  <select class="select sm" data-act-change="qpriority" data-id="${item.id}" style="width:90px">
+                <td data-label="Priority">
+                  <select class="select sm" data-act-change="qpriority" data-id="${item.id}" aria-label="Priority for ${esc(item.title)}" style="width:90px">
                     <option value="20" ${item.priority >= 20 ? 'selected' : ''}>High</option>
                     <option value="10" ${item.priority === 10 ? 'selected' : ''}>Normal</option>
                     <option value="0" ${item.priority <= 0 ? 'selected' : ''}>Low</option>
                   </select>
                 </td>
-                <td style="text-align:right;white-space:nowrap">
-                  <button class="btn icon ghost sm" data-act="qmove" data-id="${item.id}" data-dir="-1" title="Move Up" ${idx === 0 ? 'disabled' : ''}>${icon('arrow-up', 'sm')}</button>
-                  <button class="btn icon ghost sm" data-act="qmove" data-id="${item.id}" data-dir="1" title="Move Down" ${idx === items.length - 1 ? 'disabled' : ''}>${icon('arrow-down', 'sm')}</button>
-                  ${isRun || isP ? `<button class="btn ghost sm" data-act="qpause" data-id="${item.id}">Pause</button>` : ''}
-                  ${item.status === 'paused' ? `<button class="btn ghost sm" data-act="qresume" data-id="${item.id}">Resume</button>` : ''}
-                  ${isFail ? `<button class="btn ghost sm" data-act="qretry" data-id="${item.id}">Retry</button>` : ''}
-                  ${isRun || isP ? `<button class="btn ghost sm danger" data-act="qcancel" data-id="${item.id}">Cancel</button>` : ''}
-                  ${!isRun ? `<button class="btn icon ghost sm danger" data-act="qremove" data-id="${item.id}" title="Remove">${icon('x', 'sm')}</button>` : ''}
+                <td data-label="Actions" style="text-align:right">
+                  <div class="queue-primary-actions">
+                    ${isRun || isP ? `<button class="btn ghost sm" data-act="qpause" data-id="${item.id}" aria-label="Pause ${esc(item.title)}">Pause</button>` : ''}
+                    ${item.status === 'paused' ? `<button class="btn ghost sm" data-act="qresume" data-id="${item.id}" aria-label="Resume ${esc(item.title)}">Resume</button>` : ''}
+                    ${isFail ? `<button class="btn ghost sm" data-act="qretry" data-id="${item.id}" aria-label="Retry ${esc(item.title)}">Retry</button>` : ''}
+                    ${isRun || isP ? `<button class="btn ghost sm danger" data-act="qcancel" data-id="${item.id}" aria-label="Cancel ${esc(item.title)}">Cancel</button>` : ''}
+                    <details class="queue-more"><summary aria-label="More actions for ${esc(item.title)}">More</summary><div class="queue-more-menu">
+                      <button class="btn ghost sm" data-act="qmove" data-id="${item.id}" data-dir="-1" ${idx === 0 ? 'disabled' : ''}>${icon('arrow-up', 'sm')}Move earlier</button>
+                      <button class="btn ghost sm" data-act="qmove" data-id="${item.id}" data-dir="1" ${idx === items.length - 1 ? 'disabled' : ''}>${icon('arrow-down', 'sm')}Move later</button>
+                      ${!isRun ? `<button class="btn ghost sm danger" data-act="qremove" data-id="${item.id}">${icon('x', 'sm')}Remove</button>` : ''}
+                    </div></details>
+                  </div>
                 </td>
               </tr>`;
             }).join('')}
@@ -1528,8 +1679,14 @@ async function renderQueue() {
         </div>
       </div>
     </header>
+    ${loadError ? `<div class="banner warn" role="alert">The queue could not be refreshed. Showing the last known queue state. ${esc(r && r.error || '')}</div>` : ''}
     ${content}
   `;
+  if (scroll) scroll.scrollTop = scrollTop;
+  if (focusInfo && focusInfo.act) {
+    const candidate = [...box.querySelectorAll('[data-act]')].find(el => el.dataset.act === focusInfo.act && (!focusInfo.id || el.dataset.id === focusInfo.id) && (!focusInfo.dir || el.dataset.dir === focusInfo.dir));
+    if (candidate) candidate.focus({ preventScroll: true });
+  }
 }
 
 // ---------------------------------------------------------------------------------------- WATCHLIST SCREEN
@@ -1559,12 +1716,11 @@ async function renderWatchlist() {
             <div class="muted small">${item.latest_episode ? `Latest: Episode ${item.latest_episode}` : 'Checking episodes...'}</div>
             <div class="muted small">Last checked: ${esc(item.last_checked ? new Date(item.last_checked * 1000).toLocaleDateString() : 'Never')}</div>
             <div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between">
-              <label class="switch sm" title="Auto-Queue new episodes"><input type="checkbox" data-act-change="wlautoqueue" data-id="${item.id}" ${item.auto_queue ? 'checked' : ''}><span class="track"></span></label>
-              <span class="small muted">Auto-Queue</span>
+              <label class="watchlist-auto-label"><span class="small muted">Auto-Queue</span><span class="switch sm"><input type="checkbox" data-act-change="wlautoqueue" data-id="${item.id}" aria-label="Automatically queue new episodes of ${esc(item.title)}" ${item.auto_queue ? 'checked' : ''}><span class="track"></span></span></label>
             </div>
             <div style="margin-top:12px;display:flex;gap:6px">
               <button class="btn sm" style="flex:1" data-act="wlcheck" data-id="${item.id}">${icon('rotate', 'sm')}Check</button>
-              <button class="btn sm icon ghost danger" data-act="wlremove" data-id="${item.id}" title="Remove">${icon('x', 'sm')}</button>
+              <button class="btn sm icon ghost danger" data-act="wlremove" data-id="${item.id}" aria-label="Remove ${esc(item.title)} from Watchlist" title="Remove from Watchlist">${icon('x', 'sm')}</button>
             </div>
           </div>
         </div>
@@ -1590,75 +1746,137 @@ async function renderWatchlist() {
 }
 
 // ---------------------------------------------------------------------------------------- MEDIA LIBRARY
-async function renderLibrary() {
+function ensureLibraryShell() {
   const box = $('#libraryPage');
-  const r = await call('library_list', S.libraryCat || 'all', S.librarySearch || '');
-  if (r.ok) S.library = r.items || [];
-  const items = S.library || [];
-
-  let filtered = items;
-  if (S.libraryMissingOnly) {
-    filtered = filtered.filter(x => (x.missing_count || 0) > 0);
-  }
-
-  let cards = '';
-  if (!filtered.length) {
-    cards = `<div class="panel empty"><div class="ico">${icon('library', 'lg')}</div><h3>No Media Found</h3><p>Scan your download folders to index your local series, movies, and episodes.</p><div style="margin-top:14px"><button class="btn primary" data-act="libscan">${icon('rotate', 'sm')}Scan Library Folders</button></div></div>`;
-  } else {
-    cards = `<div class="cards-grid">${filtered.map(item => {
-      const missing = item.missing_count || 0;
-      return `
-        <div class="media-card" data-act="libdetail" data-id="${item.id}">
-          <div class="poster">
-            <span class="ph">${icon(item.category === 'movie' ? 'film' : 'tv', 'xl')}</span>
-            <span class="badge">${esc(item.category || 'media')}</span>
+  if (!box) return null;
+  if (!$('#libResults', box)) {
+    box.innerHTML = `
+      <header class="page-head">
+        <div class="lib-head-row">
+          <div>
+            <h1>Media Library</h1>
+            <p class="muted">Safe, read-only scanner detecting seasons, episode gaps, and completeness.</p>
           </div>
-          <div class="content">
-            <div class="title" title="${esc(item.title)}">${esc(item.title)}</div>
-            <div class="muted small">${item.season_count || 1} seasons · ${item.episode_count || 0} episodes</div>
-            <div style="margin-top:8px">
-              ${missing > 0 ? `<span class="pill warn">${missing} Missing</span>` : `<span class="pill ok">Complete</span>`}
-            </div>
-            <div class="muted small mono" style="margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(item.path)}</div>
-          </div>
-        </div>
-      `;
-    }).join('')}</div>`;
-  }
-
-  box.innerHTML = `
-    <header class="page-head">
-      <div style="display:flex;align-items:center;justify-content:space-between">
-        <div>
-          <h1>Media Library</h1>
-          <p class="muted">Safe, read-only scanner detecting seasons, episode gaps, and completeness.</p>
-        </div>
-        <div>
-          <button class="btn primary sm" data-act="libscan" ${S.libraryScanning ? 'disabled' : ''}>
-            ${S.libraryScanning ? '<span class="spinner sm"></span>Scanning...' : icon('rotate', 'sm') + 'Rescan Folders'}
+          <button class="btn primary sm" id="libScanBtn" type="button" data-act="libscan">
+            ${icon('rotate', 'sm')}Rescan Folders
           </button>
         </div>
-      </div>
-      <div class="lib-toolbar" style="margin-top:14px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-        <div class="pills-row" id="libPills">
-          <button class="pill-btn ${S.libraryCat === 'all' ? 'active' : ''}" data-act="libcat" data-cat="all">All</button>
-          <button class="pill-btn ${S.libraryCat === 'anime' ? 'active' : ''}" data-act="libcat" data-cat="anime">Anime</button>
-          <button class="pill-btn ${S.libraryCat === 'tv' ? 'active' : ''}" data-act="libcat" data-cat="tv">TV</button>
-          <button class="pill-btn ${S.libraryCat === 'movie' ? 'active' : ''}" data-act="libcat" data-cat="movie">Movies</button>
+        <div class="lib-toolbar" style="margin-top:14px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+          <div class="pills-row" id="libPills" aria-label="Filter library by category">
+            <button type="button" class="pill-btn" data-act="libcat" data-cat="all" aria-pressed="false">All</button>
+            <button type="button" class="pill-btn" data-act="libcat" data-cat="anime" aria-pressed="false">Anime</button>
+            <button type="button" class="pill-btn" data-act="libcat" data-cat="tv" aria-pressed="false">TV</button>
+            <button type="button" class="pill-btn" data-act="libcat" data-cat="movie" aria-pressed="false">Movies</button>
+          </div>
+          <form id="libSearchForm" class="lib-search-form" role="search">
+            <label class="sr-only" for="libSearch">Filter media library by title</label>
+            <input class="input sm" type="search" id="libSearch" name="q" placeholder="Filter titles…" autocomplete="off" value="${esc(S.librarySearch || '')}">
+            <button class="btn sm" type="button" id="libClearSearch" data-act="libclearsearch" aria-label="Clear library search" hidden>Clear</button>
+          </form>
+          <label class="lib-missing-filter"><input type="checkbox" id="libMissingToggle" ${S.libraryMissingOnly ? 'checked' : ''}><span>Show only titles with missing episodes</span></label>
         </div>
-        <div class="input-wrap" style="width:240px">
-          <input class="input sm" id="libSearch" placeholder="Filter titles..." value="${esc(S.librarySearch || '')}">
-        </div>
-        <label class="switch sm" style="margin-left:auto"><input type="checkbox" id="libMissingToggle" ${S.libraryMissingOnly ? 'checked' : ''}><span class="track"></span></label>
-        <span class="small muted">Missing episodes only</span>
-      </div>
-    </header>
-    ${cards}
-  `;
+        <div id="libScanStatus" class="small muted" role="status" aria-live="polite" aria-atomic="true"></div>
+      </header>
+      <section id="libResults" aria-live="off" aria-busy="false"></section>
+    `;
+  }
+  updateLibraryToolbar();
+  return box;
 }
+function updateLibraryToolbar() {
+  const scan = $('#libScanBtn');
+  if (scan) {
+    scan.disabled = !!S.libraryScanning;
+    scan.innerHTML = S.libraryScanning ? '<span class="spinner sm"></span>Scanning…' : `${icon('rotate', 'sm')}Rescan Folders`;
+  }
+  const status = $('#libScanStatus');
+  if (status) status.textContent = S.libraryScanning ? 'Scanning your download folders… Your existing library remains available.' : '';
+  $$('#libPills [data-cat]').forEach(btn => {
+    const active = btn.dataset.cat === S.libraryCat;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  const search = $('#libSearch');
+  if (search && search.value !== S.librarySearch) search.value = S.librarySearch;
+  const clear = $('#libClearSearch');
+  if (clear) clear.hidden = !S.librarySearch;
+  const missing = $('#libMissingToggle');
+  if (missing) missing.checked = !!S.libraryMissingOnly;
+}
+function renderLibraryCards(items) {
+  const box = $('#libResults');
+  if (!box) return;
+  if (!items.length) {
+    let title, body, action = '';
+    const allItems = S.library || [];
+    if (!allItems.length && !S.librarySearch && S.libraryCat === 'all') {
+      title = 'No media has been scanned yet';
+      body = 'Scan your download folders to index local series, movies, and episodes. This scanner only reads your files.';
+      action = `<button class="btn primary" type="button" data-act="libscan" ${S.libraryScanning ? 'disabled' : ''}>${icon('rotate', 'sm')}Scan Library Folders</button>`;
+    } else if (S.libraryMissingOnly && allItems.length && !items.length && !S.librarySearch && S.libraryCat === 'all') {
+      title = 'No titles have missing episodes';
+      body = 'Every scanned title is currently complete.';
+      action = `<button class="btn" type="button" data-act="libclearfilters">Clear filters</button>`;
+    } else {
+      title = 'No titles match this search';
+      body = 'Try a different title, category, or missing-episodes filter.';
+      action = `<button class="btn" type="button" data-act="libclearfilters">Clear filters</button>`;
+    }
+    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('library', 'lg')}</div><h3>${title}</h3><p>${body}</p><div style="margin-top:14px">${action}</div></div>`;
+    return;
+  }
+  box.innerHTML = `<div class="cards-grid">${items.map(item => {
+    const missing = item.missing_count || 0;
+    const label = `View episodes for ${item.title}`;
+    return `
+      <article class="media-card library-media-card">
+        <button class="lib-card-button" type="button" data-act="libdetail" data-id="${item.id}" aria-label="${esc(label)}">
+          <span class="poster">
+            <span class="ph">${icon(item.category === 'movie' ? 'film' : 'tv', 'xl')}</span>
+            <span class="badge">${esc(item.category || 'media')}</span>
+          </span>
+          <span class="content">
+            <span class="title" title="${esc(item.title)}">${esc(item.title)}</span>
+            <span class="muted small">${item.season_count || 1} seasons · ${item.episode_count || 0} episodes</span>
+            <span style="margin-top:8px">${missing > 0 ? `<span class="pill warn">${missing} Missing</span>` : `<span class="pill ok">Complete</span>`}</span>
+            <span class="muted small mono library-path">${esc(item.path)}</span>
+            <span class="library-card-action">View episodes ${icon('chevron-right', 'sm')}</span>
+          </span>
+        </button>
+      </article>`;
+  }).join('')}</div>`;
+}
+async function renderLibrary(requestId = null) {
+  ensureLibraryShell();
+  const token = requestId == null ? ++S.libraryRequestId : requestId;
+  const query = S.librarySearch || '';
+  const category = S.libraryCat || 'all';
+  updateLibraryToolbar();
+  const results = $('#libResults');
+  if (!results) return;
+  results.setAttribute('aria-busy', 'true');
+  const r = await call('library_list', category, query.trim());
+  if (token !== S.libraryRequestId) return;
+  results.setAttribute('aria-busy', 'false');
+  if (!r || r.ok !== true) {
+    results.innerHTML = `<div class="panel empty" role="alert"><div class="ico">${icon('alert', 'lg')}</div><h3>Could not load the library</h3><p>${esc((r && r.error) || 'The library request failed. Your scanned files have not been changed.')}</p><div style="margin-top:14px"><button class="btn" type="button" data-act="libretry">Try again</button></div></div>`;
+    return;
+  }
+  S.library = r.items || [];
+  let filtered = S.library;
+  if (S.libraryMissingOnly) filtered = filtered.filter(x => (x.missing_count || 0) > 0);
+  renderLibraryCards(filtered);
+  if (S.libraryScanError) {
+    results.insertAdjacentHTML('afterbegin', `<div class="banner warn library-scan-error" role="alert"><div class="b-txt"><b>Library scan failed</b><div class="b-body">${esc(S.libraryScanError)} Your existing library data has been kept.</div></div><button class="btn sm" type="button" data-act="libscan" ${S.libraryScanning ? 'disabled' : ''}>Retry scan</button></div>`);
+  }
+  const status = $('#libScanStatus');
+  if (status && !S.libraryScanning) status.textContent = `${plural(filtered.length, 'title')} shown`;
+}
+const debouncedLibrarySearch = debounce(token => renderLibrary(token), 280);
 async function showLibraryDetail(itemId) {
+  const trigger = document.activeElement;
   const r = await call('library_episodes', itemId);
-  if (!r.ok) return;
+  if (!r || r.ok !== true) { toast((r && r.error) || 'Could not load this title’s episodes.', 'err'); return; }
   const item = S.library.find(x => x.id === +itemId);
   $('#missingDlgTitle').textContent = item ? `${item.title} — Episodes` : 'Episodes & Gaps';
   const eps = r.episodes || [];
@@ -1677,11 +1895,10 @@ async function showLibraryDetail(itemId) {
   }
   $('#missingDlgList').innerHTML = h;
   S.activeMissing = item;
-  $('#missingDlg').showModal();
+  showDialog($('#missingDlg'), trigger);
 }
 // ---------------------------------------------------------------------------------------- downloads screen
 const STATUS_PILL = { running: ['Downloading', 'accent'], completed: ['Completed', 'ok'], needs_attention: ['Needs attention', 'warn'], failed: ['Failed', 'err'], stopped: ['Stopped', ''] };
-let lastDlHtml = '';
 function epRow(e, j) {
   const open = S.openWhy.has(e.id), label = esc(e.label) + (e.title ? ` <span class="muted" style="font-weight:400">${esc(e.title)}</span>` : '');
   let ic, info = '';
@@ -1695,8 +1912,9 @@ function epRow(e, j) {
     default: ic = `<span class="ic-muted">${icon('circle')}</span>`; info = j.status === 'running' ? 'Waiting' : 'Not started';
   }
   const hasWhy = (e.status === 'failed' || e.status === 'attention' || e.status === 'stopped') && (e.detail || e.error_info);
+  const episodeName = String(e.label || `Episode ${e.id}`);
   const playBtn = ((e.status === 'completed' || e.status === 'skipped') && e.file_path)
-    ? ` <button class="btn sm primary btn-play" data-act="playfile" data-path="${esc(e.file_path)}" style="margin-left:auto;padding:3px 8px;font-size:11.5px">${icon('play', 'sm')}Play</button>`
+    ? ` <button class="btn sm primary btn-play" data-act="playfile" data-path="${esc(e.file_path)}" aria-label="Play ${esc(episodeName)}" style="margin-left:auto;padding:3px 8px;font-size:11.5px">${icon('play', 'sm')}Play</button>`
     : '';
 
   let errBox = '';
@@ -1716,7 +1934,7 @@ function epRow(e, j) {
         <div class="safety-badge" style="margin-bottom:8px"><svg class="i sm"><use href="#i-shield"/></svg> ${esc(err.safety || 'Your files are safe.')}</div>
         <div class="error-action-row" style="margin-top:6px;padding-top:6px">
           <div class="error-action-text"><svg class="i sm"><use href="#i-info"/></svg> <b>Next step:</b> ${esc(err.action || 'Try retrying or choose another server.')}</div>
-          ${err.can_retry !== false ? `<button class="btn sm primary" data-act="retry" style="margin-left:auto">${icon('rotate', 'sm')}Retry</button>` : ''}
+          ${err.can_retry !== false ? `<button class="btn sm primary" data-act="retry" aria-label="Retry download for ${esc(episodeName)}" style="margin-left:auto">${icon('rotate', 'sm')}Retry</button>` : ''}
         </div>
         ${err.technical ? `
           <details class="error-diagnostics" style="margin-top:8px">
@@ -1726,81 +1944,261 @@ function epRow(e, j) {
       </div>`;
   }
 
-  return `<div class="eprow ${e.status}"><span class="st">${ic}</span><span class="nm">${label}</span><span class="info">${info}${hasWhy ? ` <button class="why-btn" data-act="why" data-id="${esc(e.id)}">${open ? 'Hide details' : 'How to fix'}</button>` : ''}</span>${playBtn}${errBox}</div>`;
+  const errorId = `episode-error-${esc(e.id)}`;
+  return `<div class="eprow ${e.status}" data-episode-id="${esc(e.id)}"><span class="st" aria-hidden="true">${ic}</span><span class="nm">${label}</span><span class="info">${info}${hasWhy ? ` <button class="why-btn" data-act="why" data-id="${esc(e.id)}" aria-expanded="${open}" aria-controls="${errorId}">${open ? 'Hide details' : 'How to fix'}</button>` : ''}</span>${playBtn}${hasWhy ? `<div id="${errorId}" class="episode-error-panel" ${open ? '' : 'hidden'}>${open ? errBox : ''}</div>` : ''}</div>`;
 }
 const srvName = id => srvLabel(id);
+function buildHistoryGroups(items) {
+  const map = new Map();
+  for (const row of items || []) {
+    const source = String(row.source || 'idx'), showId = String(row.show_id || row.show_title || 'unknown');
+    const key = `${source}\u0000${showId}`;
+    if (!map.has(key)) map.set(key, { key, source, show_id: showId, title: row.show_title || showId,
+      poster_url: row.poster_url || '', media_type: row.media_type || (source === 'wit' ? 'anime' : 'tv'),
+      rows: [], last_downloaded: 0, episodeKeys: new Set(), episodeBySeason: new Map() });
+    const group = map.get(key);
+    group.rows.push(row);
+    group.poster_url = group.poster_url || row.poster_url || '';
+    group.media_type = group.media_type || row.media_type || '';
+    group.last_downloaded = Math.max(group.last_downloaded, Number(row.downloaded_at || 0));
+    const season = Number(row.season || 1), first = Number(row.episode || 1), last = Number(row.episode_end || first);
+    if (!group.episodeBySeason.has(season)) group.episodeBySeason.set(season, new Set());
+    for (let ep = first; ep <= Math.max(first, last) && ep - first < 1000; ep++) {
+      const episodeKey = `${season}:${ep}`;
+      group.episodeKeys.add(episodeKey); group.episodeBySeason.get(season).add(ep);
+    }
+  }
+  return [...map.values()].map(g => ({ ...g, episodeCount: g.episodeKeys.size }))
+    .sort((a,b) => b.last_downloaded - a.last_downloaded || a.title.localeCompare(b.title));
+}
+function compressHistoryEpisodes(numbers) {
+  const xs = [...numbers].sort((a,b) => a-b), ranges = [];
+  for (let i=0; i<xs.length;) {
+    let j=i; while (j+1<xs.length && xs[j+1]===xs[j]+1) j++;
+    const a=`E${pad2(xs[i])}`, b=`E${pad2(xs[j])}`;
+    ranges.push(j>i ? `${a}–${b}` : a); i=j+1;
+  }
+  return ranges.join(', ');
+}
+function historyEpisodesHtml(group) {
+  if (group.media_type === 'movie') return '<div class="history-episode-line">Movie file saved in history</div>';
+  return [...group.episodeBySeason.entries()].sort((a,b)=>a[0]-b[0]).map(([season, eps]) => {
+    const label = group.source === 'wit' ? '' : `<b>S${pad2(season)}</b> `;
+    return `<div class="history-episode-line">${label}${esc(compressHistoryEpisodes(eps))}</div>`;
+  }).join('');
+}
+function ensureHistoryShell() {
+  const page = $('#historyPage'); if (!page) return null;
+  if (!$('#historyResults', page)) {
+    page.innerHTML = `
+      <header class="page-head">
+        <h1>Download History</h1>
+        <p class="muted" id="historySummary">Your downloaded shows, grouped by title. Removing a show here only removes its history record; it never deletes video files.</p>
+        <div class="history-toolbar" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:14px">
+          <form id="historySearchForm" role="search" style="display:flex;gap:8px;flex:1;min-width:220px">
+            <label class="sr-only" for="historySearch">Search download history</label>
+            <input class="input sm" type="search" id="historySearch" placeholder="Search titles…" value="${esc(S.history.search || '')}" autocomplete="off">
+            <button class="btn sm" id="historyClearSearch" type="button" data-act="historyclearsearch" aria-label="Clear history search" ${S.history.search ? '' : 'hidden'}>Clear</button>
+          </form>
+          <label class="small muted" for="historySort">Sort by</label>
+          <select class="select sm" id="historySort" aria-label="Sort download history">
+            <option value="recent" ${S.history.sort === 'recent' ? 'selected' : ''}>Most recent</option>
+            <option value="title" ${S.history.sort === 'title' ? 'selected' : ''}>Title A–Z</option>
+            <option value="episodes" ${S.history.sort === 'episodes' ? 'selected' : ''}>Most episodes</option>
+          </select>
+        </div>
+      </header>
+      <section id="historyResults" aria-live="off" aria-busy="false"></section>
+    `;
+  }
+  return page;
+}
+function renderHistoryGroups(groups) {
+  const page = ensureHistoryShell(); if (!page) return;
+  const episodeTotal = groups.filter(g => g.media_type !== 'movie').reduce((n, g) => n + g.episodeCount, 0);
+  const summary = $('#historySummary');
+  if (summary) summary.textContent = `${plural(groups.length, 'show')} in your history · ${plural(episodeTotal, 'episode')} recorded. Removing a show here only removes its history record; it never deletes video files.`;
+  const input = $('#historySearch');
+  if (input && input.value !== S.history.search) input.value = S.history.search;
+  const sort = $('#historySort'); if (sort) sort.value = S.history.sort;
+  const clear = $('#historyClearSearch'); if (clear) clear.hidden = !S.history.search;
+  const query = (S.history.search || '').trim().toLocaleLowerCase();
+  let visible = groups.filter(g => !query || `${g.title} ${g.source} ${g.media_type}`.toLocaleLowerCase().includes(query));
+  if (S.history.sort === 'title') visible.sort((a, b) => a.title.localeCompare(b.title));
+  else if (S.history.sort === 'episodes') visible.sort((a, b) => b.episodeCount - a.episodeCount || b.last_downloaded - a.last_downloaded);
+  else visible.sort((a, b) => b.last_downloaded - a.last_downloaded || a.title.localeCompare(b.title));
+  const results = $('#historyResults'); if (!results) return;
+  if (!visible.length) {
+    results.innerHTML = groups.length
+      ? `<div class="panel empty"><div class="ico">${icon('search', 'lg')}</div><h3>No history matches “${esc(S.history.search)}”</h3><p>Try another title or clear your search.</p><button class="btn" type="button" data-act="historyclearsearch">Clear search</button></div>`
+      : `<div class="panel empty"><div class="ico">${icon('clock', 'lg')}</div><h3>No download history yet</h3><p>Completed shows will appear here with their poster and downloaded-episode count.</p></div>`;
+    return;
+  }
+  results.innerHTML = `<div class="history-grid">${visible.map((g, i) => {
+    const posterIndex = (S.history.groups || []).indexOf(g);
+    const date = g.last_downloaded ? new Date(g.last_downloaded * 1000).toLocaleDateString() : '';
+    const isMovie = g.media_type === 'movie';
+    const countLabel = isMovie ? 'Movie downloaded' : `${plural(g.episodeCount, 'episode')} downloaded`;
+    const posterKind = (g.poster_url || '').includes('image.tmdb.org') ? 'tmdb' : 'wit';
+    const posterId = `historyPoster${posterIndex >= 0 ? posterIndex : i}`;
+    return `<article class="history-card"><div class="history-poster" id="${posterId}">${icon(isMovie ? 'film' : 'tv', 'xl')}${g.poster_url ? `<img data-remote="${esc(g.poster_url)}" data-kind="${posterKind}" alt="Poster for ${esc(g.title)}">` : ''}<span class="history-source">${g.source === 'wit' ? 'WitAnime' : '111477'}</span></div><div class="history-card-body"><h3 title="${esc(g.title)}">${esc(g.title)}</h3><div class="history-count">${icon(isMovie ? 'film' : 'tv', 'sm')}<b>${esc(countLabel)}</b></div><div class="muted tiny">${date ? `Last download ${esc(date)}` : 'Download date unavailable'}</div>${!isMovie ? `<details class="history-details"><summary>${icon('list', 'sm')}Episode details</summary><div class="history-episodes">${historyEpisodesHtml(g)}</div></details>` : ''}<button class="btn danger sm history-delete" data-act="historydelete" data-source="${esc(g.source)}" data-show="${esc(g.show_id)}" data-title="${esc(g.title)}" aria-label="Remove ${esc(g.title)} from download history">${icon('trash-2', 'sm')}Remove from history</button></div></article>`;
+  }).join('')}</div>`;
+  loadPosters();
+}
+async function loadMissingHistoryPosters(groups) {
+  for (let i=0; i<Math.min(groups.length, 30); i++) {
+    const group=groups[i];
+    if (group.poster_url || !group.title) continue;
+    const res=await call('tmdb_search',group.title);
+    if (!res || !res.ok) continue;
+    const wantedKinds=group.source==='wit'?['tv']:['movie','tv'];
+    const matches=(res.results||[]).filter(x=>wantedKinds.includes(x.media_type)).map(x=>({...x,matchScore:titleSimilarity(x.title,group.title),typePreference:x.media_type===group.media_type?1:0})).sort((a,b)=>b.matchScore-a.matchScore || b.typePreference-a.typePreference);
+    const best=matches[0];
+    if (!best || best.matchScore<0.78 || !best.poster) continue;
+    group.poster_url=best.poster;
+    const box=$(`#historyPoster${i}`);
+    if (box) { box.innerHTML=`<img data-remote="${esc(best.poster)}" data-kind="tmdb" alt="Poster for ${esc(group.title)}"><span class="history-source">${group.source==='wit'?'WitAnime':'111477'}</span>`; loadPosters(); }
+    group.media_type=best.media_type; await call('history_set_poster',group.source,group.show_id,best.poster,best.media_type);
+  }
+}
+let historyRequestId = 0;
 async function renderHistory() {
-  const page=$('#historyPage'); if(!page)return;
-  page.innerHTML=`<header class="page-head"><h1>Download History</h1><p class="muted">A record of media you have downloaded, even if you later delete the files.</p></header><div class="panel loading"><span class="spinner"></span><span class="muted small">Loading download history…</span></div>`;
-  const r=await call('download_history_all',500); if(!r.ok){page.innerHTML=`<header class="page-head"><h1>Download History</h1></header><div class="panel empty">${esc(r.error||'Could not load history.')}</div>`;return;}
-  const items=r.items||[];
-  page.innerHTML=`<header class="page-head"><h1>Download History</h1><p class="muted">${plural(items.length,'download record')} saved in your history.</p></header>${items.length?`<div class="panel history-list">${items.map(x=>{const date=x.downloaded_at?new Date(x.downloaded_at*1000).toLocaleString():'';const ep=x.episode_end&&x.episode_end!==x.episode?`E${x.episode}–E${x.episode_end}`:`${x.season?`S${pad2(x.season)}`:''}E${pad2(x.episode)}`;return `<div class="history-row"><span class="history-icon">${icon(x.source==='wit'?'play':'film','md')}</span><div class="history-main"><b>${esc(x.show_title||'Untitled')}</b><span class="muted small">${esc(x.source==='wit'?'WitAnime':'111477')} · ${esc(ep)} · ${esc(date)}</span>${x.file_path?`<span class="muted tiny">${esc(x.file_path)}</span>`:''}</div><span class="pill ok">Downloaded</span></div>`}).join('')}</div>`:`<div class="panel empty"><div class="ico">${icon('clock','lg')}</div><h3>No download history yet</h3><p>Completed downloads will appear here.</p></div>`}`;
+  const page = ensureHistoryShell(); if (!page) return;
+  const results = $('#historyResults');
+  if (results) { results.setAttribute('aria-busy', 'true'); results.innerHTML = `<div class="panel loading"><span class="spinner"></span><span class="muted small">Loading download history…</span></div>`; }
+  const token = ++historyRequestId;
+  const r = await call('download_history_all', 2000);
+  if (token !== historyRequestId) return;
+  if (!r || !r.ok) {
+    if (results) { results.setAttribute('aria-busy', 'false'); results.innerHTML = `<div class="panel empty" role="alert"><div class="ico">${icon('alert', 'lg')}</div><h3>Could not load download history</h3><p>${esc((r && r.error) || 'The history request failed.')}</p><button class="btn" type="button" data-act="historyretry">Try again</button></div>`; }
+    return;
+  }
+  const groups = buildHistoryGroups(r.items || []); S.history.groups = groups;
+  if (results) results.setAttribute('aria-busy', 'false');
+  renderHistoryGroups(groups);
+  loadMissingHistoryPosters(groups);
 }
 
-function renderDownloads(force) {
+let lastDlJobKey = null;
+function setHtmlIfChanged(el, html) {
+  if (el && el.innerHTML !== html) el.innerHTML = html;
+}
+function renderDownloads() {
   const j = S.job, top = $('#dlTop'), tech = $('#techBox');
+  if (!top) return;
   if (!j) {
-    const h = `<header class="page-head"><h1>Downloads</h1></header><div class="panel empty"><div class="ico">${icon('download', 'lg')}</div><h3>No downloads yet</h3><p>When you start a download, you can follow its progress here.</p><div style="margin-top:16px"><button class="btn primary" data-act="nav" data-to="new">${icon('plus', 'sm')}New Download</button></div></div>`;
-    if (h !== lastDlHtml) { top.innerHTML = h; lastDlHtml = h; } tech.hidden = true; return;
+    const key = 'empty';
+    if (lastDlJobKey !== key) {
+      top.innerHTML = `<header class="page-head"><h1>Downloads</h1></header><div class="panel empty"><div class="ico">${icon('download', 'lg')}</div><h3>No downloads yet</h3><p>When you start a download, you can follow its progress here.</p><div style="margin-top:16px"><button class="btn primary" data-act="nav" data-to="new">${icon('plus', 'sm')}New Download</button></div></div>`;
+      lastDlJobKey = key;
+    }
+    if (tech) tech.hidden = true;
+    return;
   }
-  tech.hidden = false;
-  const running = j.status === 'running', c = j.counts || { total: 0, completed: 0, skipped: 0, failed: 0, attention: 0, pending: 0, active: 0 }, total = c.total;
+  if (tech) tech.hidden = false;
+  const jobKey = String(j.id ?? j.started ?? S.jobStarted ?? `${j.title || ''}|${j.dest || ''}`);
+  const episodes = Array.isArray(j.episodes) ? j.episodes : [];
+  const shellMissing = !$('#dlBanners', top) || !$('#dlActions', top) || !$('#dlEpisodeRows', top);
+  if (lastDlJobKey !== jobKey || shellMissing) {
+    top.innerHTML = `
+      <header class="page-head"><h1>Downloads</h1></header>
+      <div id="dlBanners" aria-live="polite"></div>
+      <div id="dlLiveStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div class="panel">
+        <div class="job-head">
+          <div style="min-width:0;flex:1">
+            <div class="job-title">${esc(j.title)}</div>
+            <div class="muted" style="margin-top:2px">${esc(j.subtitle || '')}</div>
+            <div class="muted small" style="margin-top:6px;display:flex;gap:6px;align-items:center">${icon('folder', 'sm')}<span class="mono" style="word-break:break-all">${esc(j.dest)}</span></div>
+          </div>
+          <span id="dlStatusPill" class="pill" style="margin-top:3px"></span>
+        </div>
+        <div class="job-head" style="padding-top:0"><div class="job-actions" id="dlActions" style="margin-left:0"></div></div>
+        <div class="prog" id="dlProgress" aria-live="off"></div>
+        <div class="stats" id="dlStats"></div>
+      </div>
+      <div id="dlEpisodeRows"></div>`;
+    lastDlJobKey = jobKey;
+  }
+
+  const running = j.status === 'running';
+  const c = j.counts || { total: 0, completed: 0, skipped: 0, failed: 0, attention: 0, pending: 0, active: 0 };
+  const total = Number(c.total) || 0;
   const [pt, pc] = running ? (j.robot_check ? ['Needs attention', 'warn'] : [j.stage_text || 'Working', 'accent']) : (STATUS_PILL[j.status] || ['Ready', '']);
-  const okN = c.completed + c.skipped, badN = c.failed + c.attention;
+  const okN = (Number(c.completed) || 0) + (Number(c.skipped) || 0);
+  const badN = (Number(c.failed) || 0) + (Number(c.attention) || 0);
+
   let ban = '';
-  if (running && j.robot_check) ban += `<div class="banner warn">${icon('shield')}<div class="b-txt"><div class="b-title">A robot check needs your help</div><div class="b-body">A browser window has opened. Complete the check there.</div></div></div>`;
+  if (running && j.robot_check) ban += `<div class="banner warn" role="status">${icon('shield')}<div class="b-txt"><div class="b-title">A robot check needs your help</div><div class="b-body">A browser window has opened. Complete the check there.</div></div></div>`;
   if (j.error && j.status !== 'completed') {
     const err = j.error;
-    ban += `
-      <div class="error-card">
-        <div class="error-card-head">
-          <svg class="i lg"><use href="#i-alert"/></svg>
-          <div style="flex:1">
-            <div class="error-card-title">${esc(err.title || 'Download Issue')}</div>
-            <div class="error-card-body" style="margin-top:2px">${esc(err.friendly || 'Something interrupted the download.')}</div>
-          </div>
-        </div>
-        <div class="safety-badge"><svg class="i sm"><use href="#i-shield"/></svg> ${esc(err.safety || 'Your files are safe. Any completed episodes have been saved.')}</div>
-        <div class="error-action-row">
-          <div class="error-action-text"><svg class="i sm"><use href="#i-info"/></svg> <b>What you can do:</b> ${esc(err.action || 'Click Retry to try again.')}</div>
-          ${err.can_retry !== false ? `<button class="btn primary sm" data-act="retry"><svg class="i sm"><use href="#i-rotate"/></svg>Retry Download</button>` : ''}
-        </div>
-        ${err.technical ? `
-          <details class="error-diagnostics">
-            <summary>Show technical diagnostics</summary>
-            <pre>${esc(err.technical)}</pre>
-          </details>` : ''}
-      </div>`;
+    ban += `<div class="error-card" role="alert">
+      <div class="error-card-head"><svg class="i lg"><use href="#i-alert"/></svg><div style="flex:1"><div class="error-card-title">${esc(err.title || 'Download Issue')}</div><div class="error-card-body" style="margin-top:2px">${esc(err.friendly || 'Something interrupted the download.')}</div></div></div>
+      <div class="safety-badge"><svg class="i sm"><use href="#i-shield"/></svg> ${esc(err.safety || 'Your files are safe. Any completed episodes have been saved.')}</div>
+      <div class="error-action-row"><div class="error-action-text"><svg class="i sm"><use href="#i-info"/></svg> <b>What you can do:</b> ${esc(err.action || 'Click Retry to try again.')}</div>${err.can_retry !== false ? `<button class="btn primary sm" data-act="retry" aria-label="Retry this download"><svg class="i sm"><use href="#i-rotate"/></svg>Retry Download</button>` : ''}</div>
+      ${err.technical ? `<details class="error-diagnostics"><summary>Show technical diagnostics</summary><pre>${esc(err.technical)}</pre></details>` : ''}
+    </div>`;
   }
-  if (!running) {
-    if (j.status === 'completed') ban += `<div class="banner ok">${icon('circle-check')}<div class="b-txt"><div class="b-title">${j.links_only ? 'Links collected' : (okN === 1 ? 'Your episode is ready' : `All ${okN} episodes are ready`)}</div></div></div>`;
-    if (j.status === 'needs_attention') ban += `<div class="banner warn">${icon('alert')}<div class="b-txt"><div class="b-title">Finished with issues</div><div class="b-body">Some episodes need attention. See below for details on how to fix each.</div></div></div>`;
+  if (!running && j.status === 'completed') ban += `<div class="banner ok" role="status">${icon('circle-check')}<div class="b-txt"><div class="b-title">${j.links_only ? 'Links collected' : (okN === 1 ? 'Your episode is ready' : `All ${okN} episodes are ready`)}</div></div></div>`;
+  if (!running && j.status === 'needs_attention') ban += `<div class="banner warn" role="status">${icon('alert')}<div class="b-txt"><div class="b-title">Finished with issues</div><div class="b-body">Some episodes need attention. See below for details on how to fix each.</div></div></div>`;
+  setHtmlIfChanged($('#dlBanners'), ban);
+  const liveStatus = $('#dlLiveStatus');
+  const liveText = running ? `${j.robot_check ? 'Robot check required.' : (j.current_label ? j.current_label + ': ' : '') + (j.stage_text || 'Download in progress.')}` : (STATUS_PILL[j.status] || ['Download status updated'])[0];
+  if (liveStatus && liveStatus.textContent !== liveText) liveStatus.textContent = liveText;
+
+  const pill = $('#dlStatusPill');
+  if (pill) {
+    pill.className = `pill ${pc}`;
+    if (pill.textContent !== pt) pill.textContent = pt;
   }
-  let cur = '';
-  if (running) {
-    let line = esc(j.stage_text || 'Working'), bar = '<div class="bar indet"><i></i></div>', extra = '';
-    if (j.stage === 'downloading') {
-      if (j.percent != null) { bar = `<div class="bar"><i style="width:${j.percent}%"></i></div>`; extra = `${j.percent.toFixed(1)}%${j.mb ? ' · ' + fmtMB(j.mb) : ''}${j.speed ? ' · ' + j.speed.toFixed(1) + ' MB/s' : ''}`; }
-      else if (j.mb) { extra = `${fmtMB(j.mb)} downloaded`; }
-    }
-    cur = `<div class="cur"><div class="who">${j.robot_check ? `<span class="ic-warn">${icon('shield')}</span>` : '<span class="spinner" style="color:var(--accent)"></span>'}<span>${j.current_label ? esc(j.current_label) + ' &ndash; ' : ''}${line}</span></div>${extra ? `<div class="stage">${esc(extra)}</div>` : ''}${bar}</div>`;
-  }
-  const pct = total ? Math.round(j.done * 100 / total) : 0;
-  const prog = total ? `<div class="prog-line"><span class="big">${j.done} of ${plural(total, 'episode')}</span><span class="muted small">${pct}%</span></div><div class="bar"><i style="width:${pct}%"></i></div>` : '';
+
   const acts = running
     ? `<button class="btn" data-act="togglebrowser">${icon('monitor', 'sm')}${j.browser_visible ? 'Hide' : 'Show'} browser</button><button class="btn" data-act="openfolder">${icon('folder-open', 'sm')}Open folder</button><button class="btn danger" data-act="stop">${icon('stop', 'sm')}Stop</button>`
     : `<button class="btn" data-act="openfolder">${icon('folder-open', 'sm')}Open download folder</button><button class="btn primary" data-act="retry">${icon('rotate', 'sm')}Run again</button><button class="btn" data-act="nav" data-to="new">${icon('plus', 'sm')}New download</button>`;
-  const list = j.episodes && j.episodes.length ? `<div class="panel eplist" style="margin-top:16px"><div class="step-head" style="padding:12px 18px;margin:0;border-bottom:1px solid var(--border)"><h2>Episodes</h2></div><div class="body">${j.episodes.map(e => epRow(e, j)).join('')}</div></div>` : '';
-  const html = `<header class="page-head"><h1>Downloads</h1></header>${ban}
-    <div class="panel"><div class="job-head"><div style="min-width:0;flex:1"><div class="job-title">${esc(j.title)}</div><div class="muted" style="margin-top:2px">${esc(j.subtitle || '')}</div>
-      <div class="muted small" style="margin-top:6px;display:flex;gap:6px;align-items:center">${icon('folder', 'sm')}<span class="mono" style="word-break:break-all">${esc(j.dest)}</span></div></div>
-      <span class="pill ${pc}" style="margin-top:3px">${esc(pt)}</span></div>
-      <div class="job-head" style="padding-top:0"><div class="job-actions" style="margin-left:0">${acts}</div></div>
-      <div class="prog">${prog}${cur}</div>
-      <div class="stats"><div class="stat ok"><div class="n">${okN}</div><div class="l">Completed</div></div><div class="stat ${badN ? 'err' : ''}"><div class="n">${badN}</div><div class="l">Need attention</div></div><div class="stat"><div class="n">${c.pending + c.active}</div><div class="l">Remaining</div></div><div class="stat"><div class="n">${total}</div><div class="l">Total</div></div></div></div>${list}`;
-  if (force || html !== lastDlHtml) {
-    top.innerHTML = html; lastDlHtml = html;
+  setHtmlIfChanged($('#dlActions'), acts);
+
+  let cur = '';
+  if (running) {
+    let line = esc(j.stage_text || 'Working'), bar = '<div class="bar indet" role="progressbar" aria-label="Current download stage" aria-valuemin="0" aria-valuemax="100" aria-valuetext="In progress" aria-busy="true"><i></i></div>', extra = '';
+    if (j.stage === 'downloading') {
+      if (j.percent != null) {
+        const currentPct = Math.max(0, Math.min(100, Number(j.percent) || 0));
+        bar = `<div class="bar" role="progressbar" aria-label="Current episode download" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${currentPct}"><i style="width:${currentPct}%"></i></div>`;
+        extra = `${currentPct.toFixed(1)}%${j.mb ? ' · ' + fmtMB(j.mb) : ''}${j.speed ? ' · ' + Number(j.speed).toFixed(1) + ' MB/s' : ''}`;
+      } else if (j.mb) extra = `${fmtMB(j.mb)} downloaded`;
+    }
+    cur = `<div class="cur"><div class="who" aria-live="off">${j.robot_check ? `<span class="ic-warn" aria-hidden="true">${icon('shield')}</span>` : '<span class="spinner" style="color:var(--accent)" aria-hidden="true"></span>'}<span>${j.current_label ? esc(j.current_label) + ' – ' : ''}${line}</span></div>${extra ? `<div class="stage">${esc(extra)}</div>` : ''}${bar}</div>`;
   }
+  const done = Math.max(0, Number(j.done) || 0);
+  const pct = total ? Math.max(0, Math.min(100, Math.round(done * 100 / total))) : 0;
+  const prog = total ? `<div class="prog-line"><span class="big">${done} of ${plural(total, 'episode')}</span><span class="muted small">${pct}%</span></div><div class="bar" role="progressbar" aria-label="Overall download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>` : '';
+  setHtmlIfChanged($('#dlProgress'), `${prog}${cur}`);
+  setHtmlIfChanged($('#dlStats'), `<div class="stat ok"><div class="n">${okN}</div><div class="l">Completed</div></div><div class="stat ${badN ? 'err' : ''}"><div class="n">${badN}</div><div class="l">Need attention</div></div><div class="stat"><div class="n">${(Number(c.pending) || 0) + (Number(c.active) || 0)}</div><div class="l">Remaining</div></div><div class="stat"><div class="n">${total}</div><div class="l">Total</div></div>`);
+
+  const episodeRoot = $('#dlEpisodeRows');
+  if (!episodeRoot) return;
+  if (!episodes.length) { episodeRoot.hidden = true; episodeRoot.innerHTML = ''; return; }
+  episodeRoot.hidden = false;
+  if (!$('.eplist', episodeRoot)) episodeRoot.innerHTML = `<div class="panel eplist" style="margin-top:16px"><div class="step-head" style="padding:12px 18px;margin:0;border-bottom:1px solid var(--border)"><h2>Episodes</h2></div><div class="body" id="dlEpisodeList" aria-live="off"></div></div>`;
+  const rows = $('#dlEpisodeList');
+  const nextIds = new Set(episodes.map(e => String(e.id)));
+  [...rows.children].forEach(node => { if (!nextIds.has(node.dataset.episodeId)) node.remove(); });
+  episodes.forEach(e => {
+    const id = String(e.id), html = epRow(e, j);
+    let node = [...rows.children].find(child => child.dataset.episodeId === id);
+    if (!node) { rows.insertAdjacentHTML('beforeend', html); return; }
+    const fresh = document.createElement('div'); fresh.innerHTML = html;
+    const next = fresh.firstElementChild;
+    if (node.outerHTML !== next.outerHTML) {
+      const focused = node.contains(document.activeElement) ? document.activeElement : null;
+      const act = focused && focused.dataset.act, focusId = focused && focused.dataset.id;
+      node.replaceWith(next);
+      if (act) {
+        const replacement = [...next.querySelectorAll('[data-act]')].find(x => x.dataset.act === act && (!focusId || x.dataset.id === focusId));
+        if (replacement) replacement.focus({ preventScroll: true });
+      }
+    }
+  });
 }
 function appendLog(lines) {
   if (!lines.length) return; const pre = $('#logPre'); if (!pre) return;
@@ -1811,7 +2209,7 @@ function appendLog(lines) {
 // ---------------------------------------------------------------------------------------- shared settings rows
 const row = (label, desc, ctl, cls = '') => `<div class="row ${cls}"><div class="txt"><div class="lbl">${label}</div>${desc ? `<div class="desc">${desc}</div>` : ''}</div><div class="ctl">${ctl}</div></div>`;
 const sw = (key, extra = '') => `<label class="switch"><input type="checkbox" data-set="${key}" ${S.st[key] ? 'checked' : ''} ${extra}><span class="track"></span></label>`;
-const browserSelect = () => `<select class="select sm" style="width:250px" data-set="browser" aria-label="Browser">${(S.meta.browsers || []).map(b => `<option value="${b.id}" ${S.st.browser === b.id ? 'selected' : ''}>${esc(b.label)}</option>`).join('')}</select>`;
+const browserSelect = () => `<select class="select sm" style="width:250px" data-set="browser">${(S.meta.browsers || []).map(b => `<option value="${b.id}" ${S.st.browser === b.id ? 'selected' : ''}>${esc(b.label)}</option>`).join('')}</select>`;
 function serverRows(ids) {
   let n = 0;
   return ids.map((id, i) => {
@@ -1839,7 +2237,7 @@ function moveServer(id, dir) {
   const pr = [...S.st.server_priority], a = pr.indexOf(group[i]), b = pr.indexOf(group[j]);
   [pr[a], pr[b]] = [pr[b], pr[a]];
   set({ server_priority: pr });
-  if (S.screen === 'settings') renderSettings(); else renderReview();
+  if (S.screen === 'settings') renderServerSettingsRows({ act: 'srvmove', id, dir: String(dir) }); else renderReview();
 }
 
 // ---------------------------------------------------------------------------------------- destination check
@@ -1862,17 +2260,64 @@ function renderDestFb() {
 }
 
 // ---------------------------------------------------------------------------------------- SETTINGS SCREEN
+function associateSettingsLabels() {
+  const root = $('#setPage'); if (!root) return;
+  root.querySelectorAll('.row').forEach((rowEl, index) => {
+    const label = rowEl.querySelector('.lbl');
+    if (!label) return;
+    if (!label.id) label.id = `setting-label-${index}`;
+    const controls = rowEl.querySelectorAll('.ctl input, .ctl select, .ctl textarea, .ctl button, .ctl [role=radiogroup]');
+    controls.forEach(control => {
+      if (control.matches('[role=radiogroup]')) {
+        control.setAttribute('aria-labelledby', label.id);
+        return;
+      }
+      if (control.dataset.act === 'browse') {
+        control.setAttribute('aria-label', `Browse for ${label.textContent.trim()}`);
+      } else if (control.dataset.act === 'toggleSecret') {
+        // The button already has a context-specific changing label.
+      } else if (!control.hasAttribute('aria-label') && !control.hasAttribute('aria-labelledby')) {
+        control.setAttribute('aria-labelledby', label.id);
+      }
+    });
+  });
+  root.querySelectorAll('.seg[role=radiogroup]').forEach(group => {
+    const radios = [...group.querySelectorAll('[role=radio]')];
+    if (!group.hasAttribute('aria-labelledby') && !group.hasAttribute('aria-label')) {
+      const rowEl = group.closest('.row'), label = rowEl && rowEl.querySelector('.lbl');
+      if (label) { if (!label.id) label.id = `setting-group-${Math.random().toString(36).slice(2, 8)}`; group.setAttribute('aria-labelledby', label.id); }
+    }
+    radios.forEach(radio => { radio.tabIndex = radio.getAttribute('aria-checked') === 'true' ? 0 : -1; });
+  });
+}
+function updateSettingsDependencies() {
+  const keepZip = $('#setPage .row.sub');
+  if (keepZip) keepZip.hidden = !S.st.unzip;
+  const msGroup = [...$('#setPage').querySelectorAll('.set-group')].find(group => (group.querySelector('h3')?.textContent || '').includes('Media Server Integration'));
+  if (msGroup) [...msGroup.querySelectorAll('.panel > .row')].forEach((rowEl, index) => { if (index > 0) rowEl.hidden = (S.st.ms_type || 'none') === 'none'; });
+}
+function renderServerSettingsRows(focus = null) {
+  const box = $('#serverSettingsRows'); if (!box) return;
+  box.innerHTML = serversBlock();
+  if (focus) {
+    const target = focus.srv ? box.querySelector(`[data-srv="${focus.srv}"]`) : box.querySelector(`[data-act="${focus.act}"][data-id="${focus.id}"][data-dir="${focus.dir}"]`);
+    if (target) target.focus({ preventScroll: true });
+  }
+}
 function renderSettings() {
-  const st = S.st;
-  const pathCtl = key => `<div class="path-ctl"><input class="input sm" data-path="${key}" value="${esc(st[key] || '')}" aria-label="Folder"><button class="btn sm" data-act="browse" data-key="${key}">Browse...</button></div>`;
-  const seg = (key, opts) => `<div class="seg" role="radiogroup">${opts.map(([v, l]) => `<button role="radio" aria-checked="${String(st[key]) === String(v)}" data-act="setseg" data-key="${key}" data-v="${esc(v)}">${l}</button>`).join('')}</div>`;
+  const st = S.st, root = $('#setPage'), scroll = root && root.closest('.scroll');
+  const previousScroll = scroll ? scroll.scrollTop : 0;
+  const previousDetails = root ? [...root.querySelectorAll('details')].map(d => d.open) : [];
+  const active = document.activeElement;
+  const focusInfo = root && active && root.contains(active) ? { id: active.id, set: active.dataset.set, path: active.dataset.path, srv: active.dataset.srv, act: active.dataset.act, key: active.dataset.key, target: active.dataset.target } : null;
+  const pathCtl = key => { const label = key === 'dir' ? 'WitAnime download folder' : '111477 download folder'; return `<div class="path-ctl"><input class="input sm" data-path="${key}" value="${esc(st[key] || '')}" aria-label="${label}"><button type="button" class="btn sm" data-act="browse" data-key="${key}" aria-label="Browse for ${label}">Browse...</button></div>`; };
+  const seg = (key, opts) => `<div class="seg" id="settingRadio-${key}" role="radiogroup" aria-label="${esc(key.replaceAll('_', ' '))}">${opts.map(([v, l]) => { const on = String(st[key]) === String(v); return `<button type="button" role="radio" tabindex="${on ? 0 : -1}" aria-checked="${on}" data-act="setseg" data-key="${key}" data-v="${esc(v)}">${l}</button>`; }).join('')}</div>`;
   const namingCleanOn = st.idx_naming !== 'original';
-  const namingSeg = `<div class="seg" role="radiogroup"><button role="radio" aria-checked="${namingCleanOn}" data-act="setseg" data-key="idx_naming" data-v="${esc(namingClean())}">Clean episode names</button><button role="radio" aria-checked="${!namingCleanOn}" data-act="setseg" data-key="idx_naming" data-v="original">Original filenames</button></div>`;
+  const namingSeg = `<div class="seg" id="settingRadio-idx_naming" role="radiogroup" aria-label="Episode filename format"><button type="button" role="radio" tabindex="${namingCleanOn ? 0 : -1}" aria-checked="${namingCleanOn}" data-act="setseg" data-key="idx_naming" data-v="${esc(namingClean())}">Clean episode names</button><button type="button" role="radio" tabindex="${!namingCleanOn ? 0 : -1}" aria-checked="${!namingCleanOn}" data-act="setseg" data-key="idx_naming" data-v="original">Original filenames</button></div>`;
 
   $('#setPage').innerHTML = `
     <header class="page-head">
-      <h1>Settings</h1>
-      <p class="muted">Changes are saved automatically and applied to your downloads.</p>
+      <div class="settings-heading-row"><div><h1>Settings</h1><p class="muted">Changes are saved automatically and applied to your downloads.</p></div><div id="settingsSaveStatus" class="settings-save-status" role="status" aria-live="polite"></div></div>
     </header>
 
     <div class="panel" style="padding:16px 20px;margin-bottom:20px;display:flex;align-items:center;justify-content:space-between;background:color-mix(in srgb, var(--accent) 8%, var(--surface));border:1px solid color-mix(in srgb, var(--accent) 30%, transparent);border-radius:12px;flex-wrap:wrap;gap:12px">
@@ -1906,7 +2351,7 @@ function renderSettings() {
         ${row('Folder layout', 'How episodes are arranged on disk.', seg('idx_layout', [['flat', 'One folder per show'], ['plex', 'Season folders (Plex / Jellyfin)']]))}
         ${row('Episode filename format', 'Clean names use a standard S01E01 format. Original keeps the server filename.', namingSeg)}
         ${row('Extract ZIP archives automatically', 'Unpack WitAnime episodes automatically when a download finishes.', sw('unzip'))}
-        ${st.unzip ? row('Keep the ZIP file after extracting', 'Uses about double the disk space.', sw('keep_zip'), 'sub') : ''}
+        ${row('Keep the ZIP file after extracting', 'Only applies when automatic extraction is enabled. Uses about double the disk space.', sw('keep_zip'), 'sub')}
       </div>
     </div>
 
@@ -1925,7 +2370,13 @@ function renderSettings() {
         ${row('Auto-download subtitles', 'Automatically keep the discovered subtitle languages for 111477 episodes.', sw('sub_auto'))}
         ${row('Preferred subtitle languages', 'Comma-separated language codes, for example “ar, en”.', `<input class="input sm" style="width:220px" data-set="sub_langs_str" value="${esc(Array.isArray(st.sub_langs) ? st.sub_langs.join(', ') : (st.sub_langs || 'en, ar'))}" aria-label="Subtitle languages">`)}
         ${row('Subtitle provider', 'External service used when a show has no built-in subtitle files.', seg('sub_provider', [['opensubtitles', 'OpenSubtitles'], ['subdl', 'Subdl']]))}
-        ${row('Subtitle API key', 'Required by some providers. Stored encrypted with Windows DPAPI.', `<div style="display:flex;gap:6px"><input type="password" id="subApiInput" class="input sm" style="width:200px" placeholder="Paste API key..."><button class="btn sm" data-act="subsavekey">Save key</button></div>`)}
+      </div>
+    </div>
+
+    <div class="set-group">
+      <h2>Integrations &amp; API Credentials</h2>
+      <div class="panel">
+        ${row('Subtitle provider API key', 'Only needed by subtitle providers that require an account key. Stored encrypted with Windows DPAPI.', `<div class="credential-controls"><input type="password" id="subApiInput" class="input sm" style="width:200px" placeholder="Paste API key..." aria-label="Subtitle provider API key"><button type="button" class="btn sm" data-act="toggleSecret" data-target="subApiInput" aria-label="Show subtitle API key" aria-pressed="false">Show</button><button type="button" class="btn sm" data-act="subsavekey">Save key</button><span id="subKeyStatus" class="credential-status small muted" role="status" aria-live="polite" aria-atomic="true"></span></div>`)}
       </div>
     </div>
 
@@ -1949,15 +2400,15 @@ function renderSettings() {
           <div class="panel">
             ${row('Media server type', 'Notify your home media server after downloads finish.', seg('ms_type', [['none', 'None'], ['plex', 'Plex'], ['jellyfin', 'Jellyfin']]))}
             ${row('Server URL', 'For example http://localhost:32400 (Plex) or http://localhost:8096 (Jellyfin).', `<input class="input sm" style="width:280px" data-set="ms_url" value="${esc(st.ms_url || '')}">`)}
-            ${row('API token / key', 'Encrypted securely with Windows DPAPI.', `<div style="display:flex;gap:6px"><input type="password" id="msTokenInput" class="input sm" style="width:200px" placeholder="Paste token..."><button class="btn sm" data-act="mssavetoken">Save token</button></div>`)}
-            ${row('Connection test', 'Verify the server URL and token.', `<button class="btn sm" data-act="mstest">Test connection</button>`)}
+            ${row('API token / key', 'Encrypted securely with Windows DPAPI.', `<div style="display:flex;gap:6px"><input type="password" id="msTokenInput" class="input sm" style="width:200px" placeholder="Paste token..." aria-label="Media server API token"><button type="button" class="btn sm" data-act="toggleSecret" data-target="msTokenInput" aria-label="Show media server API token" aria-pressed="false">Show</button><button type="button" class="btn sm" data-act="mssavetoken">Save token</button><span id="msTokenStatus" class="credential-status small muted" role="status" aria-live="polite" aria-atomic="true"></span></div>`)}
+            ${row('Connection test', 'Verify the server URL and token.', `<button type="button" class="btn sm" data-act="mstest">Test connection</button><span id="msTestStatus" class="credential-status small muted" role="status" aria-live="polite" aria-atomic="true"></span>`)}
             ${row('Auto-refresh library', 'Trigger a server library scan when a download finishes.', sw('ms_auto_refresh'))}
           </div>
         </div>
 
         <div class="set-group" style="margin-bottom:0">
           <h3 style="font-size:14px;margin-bottom:8px">WitAnime Download Servers</h3>
-          <div class="panel" style="padding-top:14px;padding-bottom:10px">${serversBlock()}</div>
+          <div class="panel" style="padding-top:14px;padding-bottom:10px"><div id="serverSettingsRows">${serversBlock()}</div></div>
         </div>
 
         <div class="set-group" style="margin-bottom:0">
@@ -1970,11 +2421,24 @@ function renderSettings() {
             ${row('Detailed debug logging', 'Saves verbose logs for troubleshooting.', sw('detailed'))}
             ${row('Appearance', 'Choose light, dark, or follow your Windows theme.', seg('theme', [['light', 'Light'], ['dark', 'Dark'], ['system', 'Same as Windows']]))}
             ${row('Open program folder', 'Open the folder containing application files.', '<button class="btn sm" data-act="appdir">Open folder</button>')}
-            ${row('Reset all settings', 'Restores factory defaults and re-enables the setup wizard.', '<button class="btn sm danger" data-act="reset">Reset settings...</button>')}
+            ${row('Reset all settings', 'Restores factory defaults and re-enables the setup wizard.', '<button type="button" class="btn sm danger" data-act="reset">Reset settings...</button>', 'reset-setting-row')}
           </div>
         </div>
       </div>
     </details>`;
+  associateSettingsLabels();
+  updateSettingsDependencies();
+  renderSaveStatus();
+  [...root.querySelectorAll('details')].forEach((d, i) => { if (i < previousDetails.length) d.open = previousDetails[i]; });
+  if (scroll) scroll.scrollTop = previousScroll;
+  if (focusInfo) {
+    let target = focusInfo.id ? document.getElementById(focusInfo.id) : null;
+    if (!target && focusInfo.set) target = [...root.querySelectorAll('[data-set]')].find(el => el.dataset.set === focusInfo.set);
+    if (!target && focusInfo.path) target = [...root.querySelectorAll('[data-path]')].find(el => el.dataset.path === focusInfo.path);
+    if (!target && focusInfo.srv) target = [...root.querySelectorAll('[data-srv]')].find(el => el.dataset.srv === focusInfo.srv);
+    if (!target && focusInfo.act) target = [...root.querySelectorAll('[data-act]')].find(el => el.dataset.act === focusInfo.act && (!focusInfo.key || el.dataset.key === focusInfo.key));
+    if (target) target.focus({ preventScroll: true });
+  }
 }
 
 // ---------------------------------------------------------------------------------------- episode chip toggling
@@ -2004,6 +2468,39 @@ function toggleEpisode(key, num, shift) {
   setRangeNote(null); syncEpisodeChips(); scheduleSubtitleRefresh();
 }
 
+// Queue mutations share one result-aware path so failures never look successful.
+async function runQueueAction(apiName, args, el, successMessage = '') {
+  if (el && (el.disabled || el.dataset.pending === 'true')) return false;
+  const oldValue = el && el.tagName === 'SELECT' ? el.value : null;
+  if (el) { el.disabled = true; el.dataset.pending = 'true'; }
+  try {
+    const r = await call(apiName, ...args);
+    if (!r || r.ok !== true) {
+      if (el && oldValue !== null) el.value = oldValue;
+      toast((r && r.error) || `Could not complete ${apiName.replaceAll('_', ' ')}.`, 'err');
+      return false;
+    }
+    const q = await call('queue_list');
+    if (q && q.ok) S.queue = q.items || [];
+    else toast('The action succeeded, but the queue could not be refreshed. Showing the last known state.', 'warn', 5000);
+    if (successMessage) toast(successMessage, 'ok', 2500);
+    await renderQueue();
+    return true;
+  } catch (e) {
+    if (el && oldValue !== null) el.value = oldValue;
+    toast('Queue action failed: ' + (e && e.message || e), 'err');
+    return false;
+  } finally {
+    if (el && el.isConnected) { el.disabled = false; delete el.dataset.pending; }
+  }
+}
+
+function setCredentialStatus(id, message, kind = '') {
+  const el = document.getElementById(id); if (!el) return;
+  el.textContent = message || '';
+  el.className = `credential-status small ${kind === 'error' ? 'error' : kind === 'success' ? 'success' : 'muted'}`;
+}
+
 // ---------------------------------------------------------------------------------------- events
 const actions = {
   nav: el => go(el.dataset.to),
@@ -2017,6 +2514,11 @@ const actions = {
   collectionselected() { S.idx.tm.collectionOnly=true; renderTmdbRelated(); },
   relatedopen(el) { const m=(S.idx.tm.related && S.idx.tm.related.movies || [])[+el.dataset.i]; if(m) tmdbPickRelated(m); },
   recommendopen(el) { const m=(S.idx.tm.related && S.idx.tm.related.items || [])[+el.dataset.i]; if(m) tmdbPickRelated(m); },
+  witrecommendopen(el) { const m=(S.wit.related && S.wit.related.items || [])[+el.dataset.i]; if(m && m.title) { const title=m.title; clearActiveShow(false); $('#mainQuery').value=title; witSearch(title); } },
+  recscroll(el) { const track=document.getElementById(el.dataset.track); if(track) track.scrollBy({left:(Number(el.dataset.dir)||1)*Math.max(240,track.clientWidth*.8),behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'}); },
+  historyclearsearch() { S.history.search = ''; if ($('#historySearch')) $('#historySearch').value = ''; renderHistoryGroups(S.history.groups || []); const input = $('#historySearch'); if (input) input.focus(); },
+  historyretry: () => renderHistory(),
+  async historydelete(el) { const source=el.dataset.source, showId=el.dataset.show; const title=el.dataset.title || 'this show'; if(!source || !showId) return; const ok=await confirmDialog({title:'Remove from download history?',message:`This removes ${title} and its downloaded-episode count from History. Downloaded video files will not be deleted.`,ok:'Remove history',danger:true}); if(!ok) return; const r=await call('clear_show_history',source,showId); if(!r || !r.ok) { toast(r.error || 'Could not remove this show from history.','err'); return; } toast('Show removed from history. Downloaded files were kept.','ok'); renderHistory(); },
   idxclassic() { const q = S.idx.tm.q || ($('#mainQuery').value || '').trim(); if (q) $('#mainQuery').value = q; S.idx.tm.ref = null; S.idx.tm.phase = 'idle'; startFind(q); },
   cand(el) { S.idx.cand = +el.dataset.i; renderMainResults(); },
   canduse() { const c = S.idx.cands[S.idx.cand]; if (c) loadShow(c.url); },
@@ -2065,31 +2567,51 @@ const actions = {
     if (p) { const r = await call('open_file', p); if (!r.ok) toast(r.error || 'Could not open media file.', 'err'); }
   },
   runwizard: openWizard,
-  why(el) { const id = el.dataset.id; S.openWhy.has(id) ? S.openWhy.delete(id) : S.openWhy.add(id); renderDownloads(true); },
+  retrysettingssave: () => saveNow(),
+  toggleSecret(el) {
+    const input = document.getElementById(el.dataset.target); if (!input) return;
+    const showing = input.type === 'text'; input.type = showing ? 'password' : 'text';
+    const label = input.id === 'subApiInput' ? 'subtitle API key' : 'media server API token';
+    el.textContent = showing ? 'Show' : 'Hide';
+    el.setAttribute('aria-label', `${showing ? 'Show' : 'Hide'} ${label}`);
+    el.setAttribute('aria-pressed', String(!showing));
+  },
+  why(el) { const id = el.dataset.id; S.openWhy.has(id) ? S.openWhy.delete(id) : S.openWhy.add(id); renderDownloads(); },
   async copylog() {
     try { await navigator.clipboard.writeText(S.logText); toast('Copied the technical log.', 'ok'); }
     catch { const ta = document.createElement('textarea'); ta.value = S.logText; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('Copied the technical log.', 'ok'); }
   },
   setseg(el) {
-    const k = el.dataset.key;
+    const k = el.dataset.key, group = el.closest('[role=radiogroup]');
     set({ [k]: el.dataset.v });
+    if (group) [...group.querySelectorAll('[role=radio]')].forEach(radio => {
+      const checked = radio === el; radio.setAttribute('aria-checked', String(checked)); radio.tabIndex = checked ? 0 : -1;
+    });
     if (k === 'theme') applyTheme();
-    renderSettings(); renderReview();
+    if (k === 'ms_type') updateSettingsDependencies();
+    renderReview();
+    el.focus({ preventScroll: true });
   },
   browse: el => browse(el.dataset.key),
   async reset() {
-    if (await confirmDialog({ title: 'Reset all settings?', message: 'Every setting goes back to its original value. Your downloaded files are not touched.', ok: 'Reset settings', danger: true })) {
+    if (await confirmDialog({ title: 'Reset all settings?', message: 'Every setting goes back to its original value and the setup wizard will run again. Your downloaded files are not touched.', ok: 'Reset settings', danger: true })) {
+      saveSoon.cancel();
+      if (saveInFlight) await saveInFlight;
       const r = noteSave(await call('reset_settings'));
       if (r.ok) { S.st = r.settings; applyTheme(); renderSettings(); renderAll(); toast('Settings were reset.', 'ok'); checkDest(); }
     }
   },
   async appdir() { const r = await call('open_folder', S.meta.app_dir); if (!r.ok) toast(r.error, 'err'); },
-  async subsavekey() {
+  async subsavekey(el) {
     const inp = $('#subApiInput'); const key = inp ? inp.value.trim() : '';
-    if (!key) { toast('Type or paste an API key first.', 'warn'); return; }
-    const r = await call('save_subtitle_key', key);
-    if (r.ok) { if (inp) inp.value = ''; toast('Subtitle API key saved securely.', 'ok'); }
-    else toast(r.error || 'Could not save the subtitle key.', 'err');
+    if (!key) { setCredentialStatus('subKeyStatus', 'Enter an API key first.', 'error'); toast('Type or paste an API key first.', 'warn'); return; }
+    if (el) el.disabled = true;
+    setCredentialStatus('subKeyStatus', 'Saving encrypted key…');
+    try {
+      const r = await call('save_subtitle_key', key);
+      if (r && r.ok === true) { if (inp) inp.value = ''; setCredentialStatus('subKeyStatus', 'Key saved securely.', 'success'); toast('Subtitle API key saved securely.', 'ok'); }
+      else { const msg = (r && r.error) || 'Could not save the subtitle key.'; setCredentialStatus('subKeyStatus', msg, 'error'); toast(msg, 'err'); }
+    } finally { if (el && el.isConnected) el.disabled = false; }
   },
 
   // Watchlist
@@ -2104,79 +2626,112 @@ const actions = {
     if (r.ok) toast(`Added "${d.show}" to Watchlist!`, 'ok'); else toast(r.error || 'Could not add to watchlist.', 'err');
   },
   async wlcheck(el) {
-    const sid = el.dataset.id;
-    toast('Checking for new episodes...', 'info', 2000);
-    const r = await call('watchlist_check', sid);
-    if (r.ok) {
-      if (r.has_new) toast(`New episodes detected for ${r.title}!`, 'ok', 4000);
-      else toast(`No new episodes found for ${r.title}.`, 'info', 3000);
-      renderWatchlist();
-    } else toast(r.error || 'Check failed.', 'err');
+    const sid = el.dataset.id, old = el.innerHTML;
+    if (el.disabled) return;
+    el.disabled = true; el.setAttribute('aria-busy', 'true'); el.innerHTML = '<span class="spinner sm"></span>Checking…';
+    try {
+      const r = await call('watchlist_check', sid);
+      if (r && r.ok === true) {
+        if (r.has_new) toast(`New episodes detected for ${r.title}!`, 'ok', 4000);
+        else toast(`No new episodes found for ${r.title}.`, 'info', 3000);
+        await renderWatchlist();
+      } else toast((r && r.error) || 'Check failed. Please try again.', 'err');
+    } finally { if (el.isConnected) { el.disabled = false; el.removeAttribute('aria-busy'); el.innerHTML = old; } }
   },
-  async wlcheckall() {
-    toast('Checking all watchlist shows...', 'info', 3000);
-    const r = await call('watchlist_check_all');
-    if (r.ok) {
-      const n = (r.results || []).filter(x => x.has_new).length;
-      if (n > 0) toast(`Found new episodes for ${n} show(s)!`, 'ok', 4000);
-      else toast('Watchlist is up to date.', 'info', 3000);
-      renderWatchlist();
-    } else toast(r.error || 'Check all failed.', 'err');
+  async wlcheckall(el) {
+    if (el.disabled) return;
+    const old = el.innerHTML; el.disabled = true; el.setAttribute('aria-busy', 'true'); el.innerHTML = '<span class="spinner sm"></span>Checking…';
+    try {
+      const r = await call('watchlist_check_all');
+      if (r && r.ok === true) {
+        const n = (r.results || []).filter(x => x.has_new).length;
+        if (n > 0) toast(`Found new episodes for ${n} show(s)!`, 'ok', 4000);
+        else toast('Watchlist is up to date.', 'info', 3000);
+        await renderWatchlist();
+      } else toast((r && r.error) || 'Check all failed. Please try again.', 'err');
+    } finally { if (el.isConnected) { el.disabled = false; el.removeAttribute('aria-busy'); el.innerHTML = old; } }
   },
   async wlremove(el) {
     const sid = el.dataset.id;
     if (await confirmDialog({ title: 'Remove from Watchlist?', message: 'This show will no longer be tracked for new episodes.', ok: 'Remove', danger: true })) {
       const r = await call('watchlist_remove', sid);
-      if (r.ok) { toast('Removed from watchlist.', 'ok'); renderWatchlist(); }
+      if (r && r.ok === true) { toast('Removed from watchlist.', 'ok'); renderWatchlist(); }
+      else toast((r && r.error) || 'Could not remove this show from the watchlist.', 'err');
     }
   },
 
   // Queue
-  async qmove(el) { await call('queue_move', el.dataset.id, +el.dataset.dir); renderQueue(); },
-  async qpause(el) { await call('queue_pause', el.dataset.id); renderQueue(); },
-  async qresume(el) { await call('queue_resume', el.dataset.id); renderQueue(); },
-  async qretry(el) { await call('queue_retry', el.dataset.id); renderQueue(); },
-  async qcancel(el) { await call('queue_cancel', el.dataset.id); renderQueue(); },
-  async qremove(el) { await call('queue_remove', el.dataset.id); renderQueue(); },
-  async qretryall() { await call('queue_retry_all'); renderQueue(); },
-  async qcleardone() { await call('queue_clear'); renderQueue(); },
+  qmove(el) { const item = S.queue.find(x => String(x.id) === String(el.dataset.id)); return runQueueAction('queue_move', [el.dataset.id, +el.dataset.dir], el, item ? `${item.title} moved in the queue.` : 'Queue order updated.'); },
+  qpause(el) { return runQueueAction('queue_pause', [el.dataset.id], el, 'Download paused.'); },
+  qresume(el) { return runQueueAction('queue_resume', [el.dataset.id], el, 'Download resumed.'); },
+  qretry(el) { return runQueueAction('queue_retry', [el.dataset.id], el, 'Download added to the retry queue.'); },
+  async qcancel(el) {
+    const item = S.queue.find(x => String(x.id) === String(el.dataset.id));
+    if (item && item.status === 'running') {
+      const yes = await confirmDialog({ title: 'Cancel this download?', message: `Cancel ${item.title}? The current file may be incomplete; already completed episodes are kept.`, ok: 'Cancel download', danger: true });
+      if (!yes) return;
+    }
+    return runQueueAction('queue_cancel', [el.dataset.id], el, 'Download cancelled.');
+  },
+  qremove(el) { return runQueueAction('queue_remove', [el.dataset.id], el, 'Queue entry removed. Downloaded files are not deleted.'); },
+  qretryall(el) { return runQueueAction('queue_retry_all', [], el, 'Failed downloads were queued for retry.'); },
+  async qcleardone(el) {
+    const yes = await confirmDialog({ title: 'Clear finished queue entries?', message: 'This removes completed entries from the queue only. Downloaded files in your folders will not be deleted.', ok: 'Clear finished' });
+    if (yes) return runQueueAction('queue_clear', [], el, 'Finished queue entries cleared. Downloaded files were kept.');
+  },
 
   // Library
-  async libscan() {
-    S.libraryScanning = true; renderLibrary();
-    toast('Scanning library folders...', 'info', 3000);
-    const r = await call('library_scan');
-    S.libraryScanning = false;
-    if (r.ok) toast(`Library scan complete: ${r.found_items || 0} shows/movies found.`, 'ok');
-    else toast(r.error || 'Library scan failed.', 'err');
-    renderLibrary();
+  async libscan(el) {
+    if (S.libraryScanning) return;
+    S.libraryScanning = true; updateLibraryToolbar();
+    const results = $('#libResults'); if (results) results.setAttribute('aria-busy', 'true');
+    toast('Scanning library folders…', 'info', 3000);
+    try {
+      const r = await call('library_scan');
+      if (r && r.ok) { S.libraryScanError = ''; toast(`Library scan complete: ${r.found_items || 0} shows/movies found.`, 'ok'); }
+      else { S.libraryScanError = (r && r.error) || 'Library scan failed. Your existing library is unchanged.'; toast(S.libraryScanError, 'err'); }
+    } finally {
+      S.libraryScanning = false; updateLibraryToolbar();
+      await renderLibrary();
+    }
   },
-  libdetail: el => showLibraryDetail(el.dataset.id),
+  libdetail: el => { S.libraryTrigger = el; showLibraryDetail(el.dataset.id); },
   libcat: el => { S.libraryCat = el.dataset.cat; renderLibrary(); },
+  libclearsearch: () => { S.librarySearch = ''; const input = $('#libSearch'); if (input) { input.value = ''; input.focus(); } renderLibrary(); },
+  libclearfilters: () => { S.librarySearch = ''; S.libraryCat = 'all'; S.libraryMissingOnly = false; if ($('#libSearch')) $('#libSearch').value = ''; updateLibraryToolbar(); renderLibrary(); },
+  libretry: () => renderLibrary(),
 
   // Media server
-  async mssavetoken() {
+  async mssavetoken(el) {
     const inp = $('#msTokenInput'); const token = inp ? (inp.value || '').trim() : '';
-    if (!token) { toast('Type or paste a token first.', 'warn'); return; }
-    const r = await call('mediaserver_save', S.st.ms_type || 'plex', S.st.ms_url || '', token, S.st.ms_library_id || '', !!S.st.ms_auto_refresh);
-    if (r.ok) { inp.value = ''; toast('Server token encrypted and saved securely with DPAPI.', 'ok'); }
-    else toast(r.error || 'Could not save token.', 'err');
+    if (!token) { setCredentialStatus('msTokenStatus', 'Enter a token first.', 'error'); toast('Type or paste a token first.', 'warn'); return; }
+    if (el) el.disabled = true;
+    setCredentialStatus('msTokenStatus', 'Saving encrypted token…');
+    try {
+      const r = await call('mediaserver_save', S.st.ms_type || 'plex', S.st.ms_url || '', token, S.st.ms_library_id || '', !!S.st.ms_auto_refresh);
+      if (r && r.ok === true) { inp.value = ''; setCredentialStatus('msTokenStatus', 'Token saved securely.', 'success'); toast('Server token encrypted and saved securely with DPAPI.', 'ok'); }
+      else { const msg = (r && r.error) || 'Could not save token.'; setCredentialStatus('msTokenStatus', msg, 'error'); toast(msg, 'err'); }
+    } finally { if (el && el.isConnected) el.disabled = false; }
   },
-  async mstest() {
-    toast('Testing server connection...', 'info', 2000);
-    const inp = $('#msTokenInput'); const token = inp ? inp.value.trim() : '';
-    const r = await call('mediaserver_test', S.st.ms_type || 'plex', S.st.ms_url || '', token || undefined);
-    if (r.ok) toast(`Connected successfully! Server: ${r.server_name || 'Media Server'} (v${r.version || '?'})`, 'ok', 5000);
-    else toast(`Connection test failed: ${r.error || 'Check URL and Token.'}`, 'err', 6000);
+  async mstest(el) {
+    if (el) el.disabled = true;
+    setCredentialStatus('msTestStatus', 'Testing server connection…');
+    try {
+      const inp = $('#msTokenInput'); const token = inp ? inp.value.trim() : '';
+      const r = await call('mediaserver_test', S.st.ms_type || 'plex', S.st.ms_url || '', token || undefined);
+      if (r && r.ok === true) { const msg = `Connected: ${r.server_name || 'Media Server'} (v${r.version || '?'})`; setCredentialStatus('msTestStatus', msg, 'success'); toast(`Connected successfully! Server: ${r.server_name || 'Media Server'} (v${r.version || '?'})`, 'ok', 5000); }
+      else { const msg = (r && r.error) || 'Check the server URL and token.'; setCredentialStatus('msTestStatus', `Connection failed: ${msg}`, 'error'); toast(`Connection test failed: ${msg}`, 'err', 6000); }
+    } finally { if (el && el.isConnected) el.disabled = false; }
   }
 };
 
 async function browse(key) {
   const cur = S.st[key];
   const r = await call('browse_folder', cur);
-  if (r.ok && r.path) {
+  if (r && r.ok && r.path) {
     set({ [key]: r.path });
-    if (S.screen === 'settings') renderSettings();
+    const input = [...document.querySelectorAll('[data-path]')].find(el => el.dataset.path === key);
+    if (input) input.value = r.path;
     checkDest();
   }
 }
@@ -2190,7 +2745,7 @@ document.addEventListener('change', async e => {
   if (t.dataset.srv) {
     S.st.server_checks[t.dataset.srv] = t.checked;
     set({ server_checks: S.st.server_checks });
-    if (S.screen === 'settings') renderSettings(); else renderReview();
+    if (S.screen === 'settings') renderServerSettingsRows({ srv: t.dataset.srv }); else renderReview();
     return;
   }
   if (t.dataset.actChange === 'collectiontoggle') {
@@ -2208,9 +2763,25 @@ document.addEventListener('change', async e => {
     }
     return;
   }
-  if (t.dataset.actChange === 'qpriority') { await call('queue_set_priority', t.dataset.id, +t.value); renderQueue(); return; }
-  if (t.dataset.actChange === 'wlautoqueue') { await call('watchlist_update', t.dataset.id, true, t.checked); return; }
-  if (t.id === 'libMissingToggle') { S.libraryMissingOnly = t.checked; renderLibrary(); return; }
+  if (t.dataset.actChange === 'qpriority') {
+    const item = S.queue.find(x => String(x.id) === String(t.dataset.id));
+    const previous = item ? Number(item.priority) : 10;
+    const selected = Number(t.value);
+    const ok = await runQueueAction('queue_set_priority', [t.dataset.id, selected], t, 'Priority updated.');
+    if (!ok && t.isConnected) t.value = String(previous);
+    if (ok && item) item.priority = selected;
+    return;
+  }
+  if (t.dataset.actChange === 'wlautoqueue') {
+    const item = S.watchlist.find(x => String(x.id) === String(t.dataset.id));
+    const previous = item ? !!item.auto_queue : !t.checked;
+    t.disabled = true;
+    const r = await call('watchlist_update', t.dataset.id, true, t.checked);
+    if (!r || r.ok !== true) { t.checked = previous; toast((r && r.error) || 'Could not update Auto-Queue.', 'err'); }
+    else if (item) item.auto_queue = t.checked;
+    if (t.isConnected) t.disabled = false;
+    return;
+  }
   if (t.dataset.path) { set({ [t.dataset.path]: t.value }); checkDestSoon(); return; }
   if (t.dataset.set) {
     const key = t.dataset.set;
@@ -2235,12 +2806,15 @@ document.addEventListener('change', async e => {
     }
     if (key === 'dir' || key === 'dir_idx') checkDestSoon();
     if (key === 'quality' || key === 'allow_lower' || key === 'profile') renderReview();
-    if (S.screen === 'settings' && (t.tagName === 'SELECT' || key === 'theme' || key === 'unzip')) renderSettings();
+    if (S.screen === 'settings' && key === 'unzip') updateSettingsDependencies();
+    if (S.screen === 'settings' && key === 'ms_auto_refresh') { /* value is reflected directly by the focused checkbox */ }
   }
 });
 
 // ---------------------------------------------------------------------------------------- first-run wizard
 let wizStep = 1;
+let wizDiskCheckSeq = 0;
+let wizDiskValid = false;
 const WIZ_TOTAL_STEPS = 5;
 const WIZ_HEADINGS = [
   ['Welcome to WitAnime Downloader!', 'First, choose where your downloads should be saved.'],
@@ -2254,8 +2828,8 @@ function openWizard() {
   const dlg = $('#wizardDlg'); if (!dlg || dlg.open) return;
   wizStep = 1;
   const st = S.st;
-  $('#wizDestPath').value = st.dir || st.dir_idx || '';
-  checkWizDisk(st.dir || st.dir_idx || '');
+  $('#wizDestPath').value = st.dir || '';
+  checkWizDisk(st.dir || '');
 
   const qual = st.quality || 'FHD';
   $$('.wiz-option-card[data-qual]').forEach(el => {
@@ -2278,7 +2852,7 @@ function openWizard() {
     const radio = el.querySelector('input'); if (radio) radio.checked = on;
   });
 
-  const aud = st.pref_audio || 'Japanese';
+  const aud = st.pref_audio ?? 'Japanese';
   $$('.wiz-pill-card[data-audio]').forEach(el => {
     const on = el.dataset.audio === aud;
     el.classList.toggle('active', on);
@@ -2292,16 +2866,23 @@ function openWizard() {
   $('#wizBatchSize').value = Number.isFinite(batch) && batch > 0 ? batch : 7;
 
   updateWizStepView();
-  dlg.showModal();
+  showDialog(dlg, document.activeElement);
 }
 
 async function checkWizDisk(path) {
-  const el = $('#wizDiskText'); if (!el) return;
-  if (!path) { el.textContent = 'Please choose a download folder.'; return; }
-  el.textContent = 'Checking available drive space...';
-  const v = await call('validate_folder', path);
-  if (v.ok) el.textContent = `${v.free_text ? v.free_text + ' free. ' : ''}${v.exists ? 'Folder found.' : 'This folder will be created automatically.'}`;
-  else el.textContent = v.message || 'This folder cannot be used.';
+  const el = $('#wizDiskText'), next = $('#wizNextBtn'); if (!el) return false;
+  const seq = ++wizDiskCheckSeq, value = String(path || '').trim();
+  wizDiskValid = false;
+  if (next) next.disabled = (wizStep === 1 || wizStep === WIZ_TOTAL_STEPS);
+  if (!value) { el.textContent = 'Please choose a download folder.'; el.setAttribute('role', 'alert'); return false; }
+  el.textContent = 'Checking available drive space…'; el.setAttribute('role', 'status');
+  const v = await call('validate_folder', value);
+  if (seq !== wizDiskCheckSeq || value !== ($('#wizDestPath')?.value || '').trim()) return false;
+  wizDiskValid = !!(v && v.ok === true);
+  if (wizDiskValid) { el.textContent = `${v.free_text ? v.free_text + ' free. ' : ''}${v.exists ? 'Folder found.' : 'This folder will be created automatically.'}`; el.classList.remove('error'); }
+  else { el.textContent = (v && (v.message || v.error)) || 'This folder cannot be used.'; el.classList.add('error'); }
+  if (next) next.disabled = (wizStep === 1 || wizStep === WIZ_TOTAL_STEPS) && !wizDiskValid;
+  return wizDiskValid;
 }
 
 function updateWizStepView() {
@@ -2316,16 +2897,20 @@ function updateWizStepView() {
   });
   const head = WIZ_HEADINGS[wizStep - 1] || WIZ_HEADINGS[0];
   const h = $('#wizHeading'), sub = $('#wizSubheading');
-  if (h) h.textContent = head[0];
+  if (h) { h.textContent = head[0]; h.setAttribute('aria-label', `Step ${wizStep} of ${WIZ_TOTAL_STEPS}: ${head[0]}`); }
+  const count = $('#wizStepCount'); if (count) count.textContent = `Step ${wizStep} of ${WIZ_TOTAL_STEPS}`;
   if (sub) sub.textContent = head[1];
+  $$('.step-dot').forEach(el => { el.setAttribute('aria-hidden', 'true'); });
 
   $('#wizBackBtn').style.display = wizStep > 1 ? 'inline-flex' : 'none';
   $('#wizSkipBtn').style.display = wizStep < WIZ_TOTAL_STEPS ? 'inline-flex' : 'none';
   if (wizStep === WIZ_TOTAL_STEPS) {
-    $('#wizNextBtn').textContent = 'Finish & Start Exploring';
+    $('#wizNextBtn').textContent = 'Finish setup';
     renderWizSummary();
+    $('#wizNextBtn').disabled = !wizDiskValid;
   } else {
     $('#wizNextBtn').innerHTML = 'Next &rarr;';
+    $('#wizNextBtn').disabled = wizStep === 1 && !wizDiskValid;
   }
 }
 
@@ -2354,6 +2939,10 @@ function renderWizSummary() {
 
 async function saveWizardPrefs() {
   const dest = ($('#wizDestPath').value || '').trim() || S.st.dir;
+  if (!wizDiskValid || !dest || dest !== ($('#wizDestPath').value || '').trim()) {
+    toast('Choose and validate a usable download folder before finishing setup.', 'warn');
+    wizStep = 1; updateWizStepView(); $('#wizDestPath').focus(); return;
+  }
   const qual = ($('input[name="wizQual"]:checked') || {}).value || 'FHD';
   const layout = ($('input[name="wizLayout"]:checked') || {}).value || 'flat';
   const naming = ($('input[name="wizNaming"]:checked') || {}).value || 'clean';
@@ -2392,8 +2981,11 @@ async function saveWizardPrefs() {
   checkDest();
   $('#wizardDlg').close();
   if (res.saved === false) {
+    S.saveStatus = { state: 'error', message: `Couldn’t save setup: ${res.save_error || 'settings file is not writable'}. Choices are active for this session but may be lost when the program closes.` };
+    renderSaveStatus();
     toast(`Your choices are active for this session, but could not be saved: ${res.save_error || 'settings file is not writable'}`, 'warn');
   } else {
+    S.saveStatus = { state: 'saved', message: 'Saved just now' }; renderSaveStatus();
     toast('Preferences saved! Welcome to WitAnime Downloader.', 'ok');
   }
 }
@@ -2402,7 +2994,7 @@ async function saveWizardPrefs() {
 function bindStatic() {
   const on = (sel, ev, fn) => { const el = $(sel); if (el) el.addEventListener(ev, fn); };
 
-  on('#mainQuery', 'keydown', e => { if (e.key === 'Enter') { e.preventDefault(); runMainSearch(); } });
+  on('#mainSearchForm', 'submit', e => { e.preventDefault(); runMainSearch(); });
   document.addEventListener('keydown', e => {
     if (e.key !== 'Enter') return;
     if (e.target && e.target.id === 'epRangeInp') { e.preventDefault(); applyEpisodeRange(); }
@@ -2412,7 +3004,19 @@ function bindStatic() {
     S.wit.error = ''; S.idx.error = '';
     updateMainSearchButton();
   });
-  on('#mainSearchBtn', 'click', runMainSearch);
+  on('#mainClearSearch', 'click', () => {
+    const q = $('#mainQuery'); if (!q) return;
+    q.value = ''; setMainFb(''); S.wit.error = ''; S.idx.error = '';
+    if (!hasActiveShow()) {
+      if (S.source === 'wit') Object.assign(S.wit, { phase: 'idle', query: '', results: [], error: '', opening: null });
+      else {
+        Object.assign(S.idx.tm, { phase: 'idle', q: '', results: [], error: '', ref: null });
+        Object.assign(S.idx, { phase: 'idle', query: '', cands: [], cand: null, error: '' });
+      }
+    }
+    updateMainSearchButton(); renderMainResults(); q.focus();
+  });
+
   on('#mainPaste', 'click', async () => {
     let text = '';
     const r = await call('paste');
@@ -2420,7 +3024,7 @@ function bindStatic() {
     if (!text) { try { text = (await navigator.clipboard.readText() || '').trim(); } catch { } }
     if (!text) { toast('Nothing in the clipboard to paste.', 'warn'); return; }
     const q = $('#mainQuery');
-    q.value = text; q.focus();
+    q.value = text; q.focus(); updateMainSearchButton();
     if (parseWitUrl(text) || /^https?:/i.test(text)) runMainSearch();
   });
   $$('.source-seg-btn[data-source]').forEach(b => b.addEventListener('click', () => setSource(b.dataset.source)));
@@ -2438,7 +3042,7 @@ function bindStatic() {
   on('#helpBtn', 'click', () => {
     const info = $('#aboutInfo');
     if (info) info.textContent = `WitAnime Media Manager ${S.meta.version || ''} · ${S.meta.app_dir || ''}`;
-    $('#helpDlg').showModal();
+    showDialog($('#helpDlg'), $('#helpBtn'));
   });
   on('#helpClose', 'click', () => $('#helpDlg').close());
   on('#openAppDir', 'click', () => actions.appdir());
@@ -2460,23 +3064,63 @@ function bindStatic() {
     dlPage.innerHTML = `<div id="dlTop"></div><details class="collapse tech" id="techBox" hidden><summary>${icon('terminal')}<span>Technical details</span><span class="muted small" style="font-weight:400">Activity log</span>${icon('chevron-down', 'chev')}</summary><div class="tools"><button class="btn sm" data-act="copylog">${icon('copy', 'sm')}Copy log</button></div><pre id="logPre" tabindex="0" aria-label="Activity log"></pre></details>`;
   }
 
-  // Library search is re-rendered, so listen at the document level.
-  document.addEventListener('input', debounce(e => {
-    if (e.target.id === 'libSearch') {
-      S.librarySearch = e.target.value.trim();
-      renderLibrary();
+  // The Library toolbar stays mounted; only the results region is refreshed.
+  document.addEventListener('input', e => {
+    if (e.target && e.target.id === 'historySearch') {
+      S.history.search = e.target.value;
+      const clear = $('#historyClearSearch'); if (clear) clear.hidden = !S.history.search;
+      renderHistoryGroups(S.history.groups || []);
+      const input = $('#historySearch'); if (input) { input.focus({ preventScroll: true }); input.setSelectionRange(input.value.length, input.value.length); }
     }
-  }, 300));
+    if (e.target && e.target.id === 'libSearch') {
+      S.librarySearch = e.target.value;
+      const token = ++S.libraryRequestId; // invalidate older responses immediately
+      const results = $('#libResults'); if (results) results.setAttribute('aria-busy', 'true');
+      updateLibraryToolbar();
+      debouncedLibrarySearch(token);
+    }
+  });
+  document.addEventListener('submit', e => {
+    if (e.target && e.target.id === 'historySearchForm') {
+      e.preventDefault(); S.history.search = $('#historySearch')?.value || ''; renderHistoryGroups(S.history.groups || []);
+    }
+    if (e.target && e.target.id === 'libSearchForm') {
+      e.preventDefault(); S.librarySearch = $('#libSearch').value; ++S.libraryRequestId; renderLibrary();
+    }
+  });
+  document.addEventListener('change', e => {
+    if (e.target && e.target.id === 'libMissingToggle') { S.libraryMissingOnly = e.target.checked; renderLibrary(); }
+    if (e.target && e.target.id === 'historySort') { S.history.sort = e.target.value; renderHistoryGroups(S.history.groups || []); }
+  });
 
-  // Keyboard navigation inside segmented / radio groups.
+  // Keyboard navigation for custom radio groups with a single tab stop.
   document.addEventListener('keydown', e => {
-    if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
-    const g = e.target.closest('[role=radiogroup]');
-    if (!g || e.target.getAttribute('role') !== 'radio') return;
-    const items = $$('[role=radio]', g), i = items.indexOf(e.target);
-    const d = (e.key === 'ArrowDown' || e.key === 'ArrowRight') ? 1 : -1;
-    const n = items[(i + d + items.length) % items.length];
-    if (n) { e.preventDefault(); n.focus(); n.click(); n.focus(); }
+    if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const current = e.target;
+    const g = current && current.closest ? current.closest('[role=radiogroup]') : null;
+    if (!g || current.getAttribute('role') !== 'radio') return;
+    const items = $$('[role=radio]:not(:disabled)', g);
+    const i = items.indexOf(current);
+    if (!items.length || i < 0) return;
+    let n;
+    if (e.key === 'Home') n = items[0];
+    else if (e.key === 'End') n = items[items.length - 1];
+    else { const d = (e.key === 'ArrowDown' || e.key === 'ArrowRight') ? 1 : -1; n = items[(i + d + items.length) % items.length]; }
+    if (!n) return;
+    e.preventDefault();
+    items.forEach(item => { item.tabIndex = item === n ? 0 : -1; });
+    n.click();
+    requestAnimationFrame(() => {
+      // Some groups re-render when a selection changes; restore focus to the
+      // newly-rendered checked radio where it still represents the same group.
+      const id = g.id;
+      const refreshed = id ? document.getElementById(id) : (g.isConnected ? g : null);
+      if (!refreshed) return;
+      const radios = $$('[role=radio]:not(:disabled)', refreshed);
+      const checked = radios.find(item => item.getAttribute('aria-checked') === 'true') || radios.find(item => item.dataset.v === n.dataset.v) || radios[0];
+      radios.forEach(item => { item.tabIndex = item === checked ? 0 : -1; });
+      if (checked) checked.focus({ preventScroll: true });
+    });
   });
 
   // Wizard listeners.
@@ -2486,6 +3130,7 @@ function bindStatic() {
     if (r.ok && r.path) { $('#wizDestPath').value = r.path; checkWizDisk(r.path); }
   });
   on('#wizDestPath', 'input', e => checkWizDisk(e.target.value.trim()));
+  on('#wizDestPath', 'blur', e => checkWizDisk(e.target.value.trim()));
   $$('.wiz-option-card[data-qual]').forEach(card => card.addEventListener('click', () => {
     $$('.wiz-option-card[data-qual]').forEach(c => c.classList.toggle('active', c === card));
     const radio = card.querySelector('input'); if (radio) radio.checked = true;
@@ -2507,7 +3152,7 @@ function bindStatic() {
     else saveWizardPrefs();
   });
   on('#wizBackBtn', 'click', () => { if (wizStep > 1) { wizStep--; updateWizStepView(); } });
-  on('#wizSkipBtn', 'click', saveWizardPrefs);
+  on('#wizSkipBtn', 'click', () => { wizStep = WIZ_TOTAL_STEPS; updateWizStepView(); });
   const wizDlg = $('#wizardDlg');
   if (wizDlg) wizDlg.addEventListener('cancel', e => { if (!S.st.wizard_completed) e.preventDefault(); });
 }

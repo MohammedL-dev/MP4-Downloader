@@ -27,7 +27,7 @@ def get_connection(db_path=None) -> sqlite3.Connection:
     return conn
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MIGRATIONS = {
     1: """
@@ -133,6 +133,12 @@ MIGRATIONS = {
         UNIQUE(source, show_id, episode_key)
     );
     CREATE INDEX IF NOT EXISTS idx_dl_history_lookup ON download_history(source, show_id);
+    """,
+    3: """
+    ALTER TABLE download_history ADD COLUMN poster_url TEXT DEFAULT '';
+    ALTER TABLE download_history ADD COLUMN media_type TEXT DEFAULT '';
+    UPDATE download_history SET media_type = CASE WHEN source = 'wit' THEN 'anime' ELSE 'tv' END
+      WHERE media_type IS NULL OR media_type = '';
     """
 }
 
@@ -156,18 +162,20 @@ def init_db(db_path=None):
 
 def record_download(source: str, show_id: str, show_title: str, season: int, episode: int,
                     episode_key: str, file_path: str = "", episode_end: int = None,
-                    db_path=None) -> bool:
+                    db_path=None, poster_url: str = "", media_type: str = "") -> bool:
     """Record an episode download into persistent history. Survives file deletion."""
     with _write_lock:
         conn = get_connection(db_path)
         try:
             conn.execute("""
-                INSERT INTO download_history (source, show_id, show_title, season, episode, episode_end, episode_key, file_path, downloaded_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO download_history (source, show_id, show_title, season, episode, episode_end, episode_key, file_path, downloaded_at, poster_url, media_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source, show_id, episode_key) DO UPDATE SET
                     file_path = excluded.file_path,
-                    downloaded_at = excluded.downloaded_at;
-            """, (str(source), str(show_id), str(show_title), season, episode, episode_end, str(episode_key), str(file_path), time.time()))
+                    downloaded_at = excluded.downloaded_at,
+                    poster_url = CASE WHEN excluded.poster_url != '' THEN excluded.poster_url ELSE download_history.poster_url END,
+                    media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE download_history.media_type END;
+            """, (str(source), str(show_id), str(show_title), season, episode, episode_end, str(episode_key), str(file_path), time.time(), str(poster_url or ""), str(media_type or "")))
             conn.commit()
             return True
         except Exception:
@@ -181,7 +189,7 @@ def get_download_history(source: str, show_id: str, db_path=None) -> list:
     conn = get_connection(db_path)
     try:
         cur = conn.execute("""
-            SELECT id, source, show_id, show_title, season, episode, episode_end, episode_key, file_path, downloaded_at
+            SELECT id, source, show_id, show_title, season, episode, episode_end, episode_key, file_path, downloaded_at, poster_url, media_type
             FROM download_history
             WHERE source = ? AND show_id = ?
             ORDER BY season ASC, episode ASC;
@@ -189,6 +197,24 @@ def get_download_history(source: str, show_id: str, db_path=None) -> list:
         return [dict(r) for r in cur.fetchall()]
     finally:
         conn.close()
+
+
+def set_download_history_poster(source: str, show_id: str, poster_url: str, media_type: str = "", db_path=None) -> bool:
+    """Backfill the poster and media type for every history row belonging to a show."""
+    with _write_lock:
+        conn = get_connection(db_path)
+        try:
+            conn.execute("""
+                UPDATE download_history SET poster_url = ?,
+                    media_type = CASE WHEN ? != '' THEN ? ELSE media_type END
+                WHERE source = ? AND show_id = ?;
+            """, (str(poster_url or ""), str(media_type or ""), str(media_type or ""), str(source), str(show_id)))
+            conn.commit()
+            return True
+        except Exception:
+            return False
+        finally:
+            conn.close()
 
 
 def clear_download_history(source: str, show_id: str, db_path=None) -> bool:
@@ -214,7 +240,7 @@ def get_all_download_history(limit=500, db_path=None):
     conn = get_connection(db_path)
     try:
         cur = conn.execute("""
-            SELECT id, source, show_id, show_title, season, episode, episode_end, episode_key, file_path, downloaded_at
+            SELECT id, source, show_id, show_title, season, episode, episode_end, episode_key, file_path, downloaded_at, poster_url, media_type
             FROM download_history ORDER BY downloaded_at DESC, id DESC LIMIT ?;
         """, (max(1, min(int(limit or 500), 2000)),))
         return [dict(r) for r in cur.fetchall()]

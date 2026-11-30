@@ -65,7 +65,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual([c["media_type"] for c in r["results"]], ["movie", "tv"])        # person dropped, duplicate dropped
         m, t = r["results"]
         self.assertEqual((m["title"], m["original_title"], m["year"], m["type_label"]), ("Parasite", "기생충", 2019, "Movie"))
-        self.assertTrue(m["poster"].startswith("https://image.tmdb.org/t/p/w185/p.jpg"))
+        self.assertTrue(m["poster"].startswith("https://image.tmdb.org/t/p/w500/p.jpg"))
         self.assertLessEqual(len(m["overview"]), 241)
         self.assertEqual((t["original_title"], t["poster"], t["year"]), ("", "", 2005))     # same original title -> not repeated
         self.assertEqual(g.call_args.kwargs["headers"]["Authorization"], "Bearer tok")

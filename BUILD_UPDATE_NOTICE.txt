@@ -1,0 +1,19 @@
+WITANIME DOWNLOADER - SOURCE UPDATE NOTICE
+
+This archive contains the updated project source and the redesigned UI/UX specification.
+The Windows executables from the previous release were intentionally left out so they
+cannot be mistaken for the updated build.
+
+To create the updated Windows app and installer:
+  1. On Windows, install Python 3 and the packages in requirements.txt.
+  2. Open this folder in Command Prompt or PowerShell.
+  3. Run: python build_distribution.py
+  4. Run dist\WitAnime-Downloader-Setup.exe.
+
+For a source-based launch, use START HERE.bat on a Windows PC with Python installed.
+
+Local settings, session credentials, TMDB keys, download history databases, and logs
+are not included in this archive. The app recreates its local state on first run. Add
+your own TMDB token/key in the app's settings or the local tmdb_config.json file.
+
+The supplied sparkles icon remains in ui/icon.ico and is used by build_distribution.py.

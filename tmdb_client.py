@@ -136,7 +136,7 @@ def _short(text, n=240):
     return cut.rstrip(",;:- ") + "…"
 
 
-def poster_url(path, size="w185"):
+def poster_url(path, size="w500"):
     return f"{IMG_BASE}/{size}{path}" if path and path.startswith("/") else ""
 
 
