@@ -23,12 +23,16 @@ ROOT_FILES = {
     "index_core.py", "index_dl.py", "installer_gui.py", "launcher.py", "library_manager.py",
     "mediaserver_client.py", "profiles.py", "queue_manager.py", "security.py", "subtitle_manager.py",
     "tmdb_client.py", "tmdb_match.py", "unified_search.py", "updater.py", "watchlist_manager.py",
-    "wit_search.py", "witanime_dl.py", "witanime_gui.py", "uninstaller.py", "requirements.txt",
+    "wit_search.py", "witanime_dl.py", "witanime_gui.py", "history_sync.py", "uninstaller.py", "requirements.txt",
     "requirements-test.txt", "WitAnime Downloader.spec", "WitAnime-Downloader-Setup.spec",
     "apply_update.py",
     "git_backup_safety.py", "RELEASE_NOTES_v2.1.2.md", "cleanup-reviewed-orphans.ps1",
 }
-UI_FILES = {"ui/index.html", "ui/app.js", "ui/styles.css", "ui/icon.ico", "ui/icon-window.ico"}
+UI_FILES = {
+    "ui/index.html", "ui/app.js", "ui/styles.css", "ui/redesign.css", "ui/palettes.css",
+    "ui/icon.ico", "ui/icon-window.ico", "ui/icon-sparkle.png",
+    "ui/logo.svg", "ui/logo-black.svg", "ui/logo-white.svg", "ui/logo-with-sparkles.svg",
+}
 LOGO_FILES = {"logo-pack/favicon.ico", "logo-pack/color/logo-color-64.png", "logo-pack/white/logo-white-64.png"}
 ALLOWED_TOP_DIRS = {"tests", "qa"}
 PRIVATE_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".m4v", ".mpeg", ".mpg",
@@ -224,8 +228,11 @@ def main(argv=None) -> int:
             print("  " + path)
         print("Removing them from the current index does not erase earlier commits or remote history.")
         print("If any contained credentials were pushed, revoke/rotate them immediately.")
-        answer = input("Untrack private files? [y/N]: ").strip().lower()
-        if answer != "y":
+        if release_auto:
+            print("PUSH BLOCKED: release automation will not automatically untrack private files. Run the normal backup option to review this cleanup.")
+            return 2
+        answer = input("Type UNTRACK PRIVATE to stage their removal (working copies are kept): ").strip()
+        if answer != "UNTRACK PRIVATE":
             print("Stopped. No commit or push was performed.")
             return 2
         git("rm", "--cached", "-r", "--ignore-unmatch", "--", *private_tracked)
@@ -235,8 +242,11 @@ def main(argv=None) -> int:
         print("\nTracked runtime/build artifacts should not be in the public source repository:")
         for path in generated_tracked:
             print("  " + path)
-        answer = input("Untrack generated files? [y/N]: ").strip().lower()
-        if answer != "y":
+        if release_auto:
+            print("PUSH BLOCKED: release automation will not automatically untrack generated files. Run the normal backup option to review this cleanup.")
+            return 2
+        answer = input("Type UNTRACK GENERATED to stage their removal (local files are kept): ").strip()
+        if answer != "UNTRACK GENERATED":
             print("Stopped. No commit or push was performed.")
             return 2
         targets = sorted({p.split("/", 1)[0] if "/" in p and p.split("/", 1)[0].lower() in BLOCKED_TOP_DIRS else p
@@ -294,8 +304,8 @@ def main(argv=None) -> int:
             if not message:
                 print("Cancelled. The reviewed source files remain staged; nothing was pushed.")
                 return 0
-            confirm = input("Create commit? [y/N]: ").strip().lower()
-            if confirm != "y":
+            confirm = input("Type COMMIT to create the local commit: ").strip()
+            if confirm != "COMMIT":
                 print("Cancelled. Nothing was committed or pushed.")
                 return 0
         git("commit", "-m", message, capture=False)
@@ -323,8 +333,8 @@ def main(argv=None) -> int:
         git("push", "-u", "origin", branch, capture=False)
         print("Push completed.")
     else:
-        confirm_push = input(f"Push to GitHub (origin/{branch})? [y/N]: ").strip().lower()
-        if confirm_push == "y":
+        confirm_push = input(f"Type PUSH to upload these commits to origin/{branch}: ").strip()
+        if confirm_push == "PUSH":
             git("push", "-u", "origin", branch, capture=False)
             print("Push completed.")
         else:

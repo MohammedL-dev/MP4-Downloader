@@ -32,11 +32,15 @@ MAIN_NAME = "WitAnime Downloader.exe"
 APP_SOURCE_FILES = (
     "app.py", "app_backend.py", "app_data.py", "cooldown.py", "db.py", "gui_index.py",
     "index_core.py", "index_dl.py", "launcher.py", "library_manager.py", "mediaserver_client.py",
-    "profiles.py", "queue_manager.py", "security.py", "history_sync.py", "subtitle_manager.py", "tmdb_client.py",
+    "profiles.py", "queue_manager.py", "security.py", "subtitle_manager.py", "tmdb_client.py",
     "tmdb_match.py", "unified_search.py", "updater.py", "watchlist_manager.py", "wit_search.py",
-    "witanime_dl.py", "witanime_gui.py",
+    "witanime_dl.py", "witanime_gui.py", "history_sync.py",
 )
-UI_FILES = ("ui/index.html", "ui/app.js", "ui/styles.css", "ui/icon.ico", "ui/icon-window.ico")
+UI_FILES = (
+    "ui/index.html", "ui/app.js", "ui/styles.css", "ui/redesign.css", "ui/palettes.css",
+    "ui/icon.ico", "ui/icon-window.ico", "ui/icon-sparkle.png",
+    "ui/logo.svg", "ui/logo-black.svg", "ui/logo-white.svg", "ui/logo-with-sparkles.svg",
+)
 LOGO_FILES = ("logo-pack/favicon.ico", "logo-pack/color/logo-color-64.png", "logo-pack/white/logo-white-64.png")
 BINARY_SUFFIXES = {".exe", ".dll", ".zip", ".pak", ".dat", ".bin", ".png", ".ico", ".jpg", ".jpeg",
                   ".webp", ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".webm", ".pdf"}

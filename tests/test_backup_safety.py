@@ -17,6 +17,12 @@ def test_private_media_archives_and_screenshot_paths_are_rejected():
 def test_only_explicit_sources_and_selected_ui_files_are_allowed():
     assert safety.allowed_path("app.py")
     assert safety.allowed_path("ui/app.js")
+    for asset in (
+        "ui/redesign.css", "ui/palettes.css", "ui/icon-sparkle.png",
+        "ui/logo.svg", "ui/logo-black.svg", "ui/logo-white.svg", "ui/logo-with-sparkles.svg",
+    ):
+        assert safety.allowed_path(asset), asset
+    assert safety.allowed_path("history_sync.py")
     assert safety.allowed_path("tests/test_backend.py")
     assert safety.allowed_path("qa/safety_audit.py")
     assert not safety.allowed_path("tests/fixtures/private_token.txt")
@@ -78,10 +84,9 @@ def test_outgoing_deletion_of_old_binary_does_not_block_safe_untracking(tmp_path
 def test_staged_source_scan_detects_machine_specific_windows_paths(tmp_path):
     repo = _repo_pair(tmp_path)
     candidate = repo / "safe.py"
-    # Assemble the sample path so the repository's own scanner does not
-    # mistake this test fixture literal for a real machine-specific path.
-    sample_path = "C:/" + "Users/" + "SomeUser/" + "OneDrive/" + "Documents/" + "private-project"
-    candidate.write_text(f'ROOT = "{sample_path}"\\n', encoding="utf-8")
+    # Build the sample path at runtime so this test source does not match the scanner.
+    machine_path = "C:/" + "/".join(("Users", "SomeUser", "OneDrive", "Documents", "private-project"))
+    candidate.write_text(f'ROOT = "{machine_path}"\\n', encoding="utf-8")
     _git(repo, "add", "safe.py")
     with patch.object(safety, "ROOT", repo):
         assert safety.scan_staged_file("safe.py")
@@ -96,9 +101,9 @@ def test_review_workflow_can_untrack_private_file_without_deleting_local_copy(tm
     _git(repo, "push", "origin", "main")
 
     # Approve untracking, create the local cleanup commit, then decline the push.
-    answers = iter(["y", "Remove tracked private settings", "y", "n"])
+    answers = iter(["UNTRACK PRIVATE", "Remove tracked private settings", "COMMIT", "NO"])
     with patch.object(safety, "ROOT", repo), patch("builtins.input", side_effect=lambda _="": next(answers)):
-        result = safety.main([])
+        result = safety.main(argv=[])
 
     assert result == 0
     assert private_file.is_file()
@@ -122,25 +127,3 @@ def test_old_private_addition_in_outgoing_history_still_blocks_push(tmp_path):
     assert len(commits) == 2
     assert "session.json" in paths
     assert any("non-allowlisted path session.json" in item for item in issues)
-
-
-
-def test_release_auto_requires_approval_then_untracks_private_and_generated_without_deleting(tmp_path):
-    repo = _repo_pair(tmp_path)
-    private_file = repo / "settings.json"
-    generated_file = repo / "WitAnime Downloader.exe"
-    private_file.write_text('{"private":"keep"}\\n', encoding="utf-8")
-    generated_file.write_bytes(b"local executable")
-    _git(repo, "add", "settings.json", "WitAnime Downloader.exe")
-    _git(repo, "commit", "-m", "track local-only files")
-    _git(repo, "push", "origin", "main")
-
-    answers = iter(["y", "y"])
-    with patch.object(safety, "ROOT", repo), patch("builtins.input", side_effect=lambda _="": next(answers)):
-        result = safety.main(["--release-auto", "--commit-message", "Release backup"])
-
-    assert result == 0
-    assert private_file.is_file()
-    assert generated_file.is_file()
-    assert _git(repo, "ls-files", "settings.json", "WitAnime Downloader.exe") == ""
-    assert _git(repo, "rev-list", "--count", "origin/main..HEAD") == "0"
