@@ -234,39 +234,80 @@ def fetch_latest_release(session=None, timeout=(5, 15)) -> dict:
     }
 
 
+DOWNLOAD_MAX_ATTEMPTS = 4
+DOWNLOAD_TIMEOUT = (30, 120)  # connect, read; release-assets can be slow to establish a TLS connection
+RETRYABLE_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
+
+
 def _download_asset(asset: dict, destination: Path, session=None, progress=None, label="Downloading") -> None:
+    """Download a trusted GitHub asset with bounded retries for transient network failures."""
     url = str(asset.get("browser_download_url") or "")
     if not url.startswith(f"https://github.com/{REPOSITORY}/releases/download/"):
         raise RuntimeError("Refusing an asset URL that is not from the configured GitHub release.")
     client = session or requests.Session()
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp = destination.with_suffix(destination.suffix + ".part")
-    try:
-        with client.get(url, headers={"User-Agent": USER_AGENT}, timeout=(10, 90), stream=True,
-                        allow_redirects=True) as response:
-            response.raise_for_status()
-            if not _trusted_github_url(response.url):
-                raise RuntimeError("GitHub redirected the download to an untrusted host.")
-            expected = int(response.headers.get("Content-Length") or asset.get("size") or 0)
-            received = 0
-            with temp.open("wb") as stream:
-                for chunk in response.iter_content(1024 * 1024):
-                    if not chunk:
-                        continue
-                    received += len(chunk)
-                    if received > MAX_DOWNLOAD_BYTES:
-                        raise RuntimeError("The release asset exceeds the supported download size.")
-                    if expected and received > expected:
-                        raise RuntimeError("The downloaded asset exceeded its advertised size.")
-                    stream.write(chunk)
-                    if progress:
-                        progress(label, received, expected)
-            if expected and received != expected:
-                raise RuntimeError("The download was interrupted: received size does not match GitHub's asset size.")
-        temp.replace(destination)
-    except Exception:
+    last_network_error = None
+
+    for attempt in range(1, DOWNLOAD_MAX_ATTEMPTS + 1):
         temp.unlink(missing_ok=True)
-        raise
+        try:
+            with client.get(url, headers={"User-Agent": USER_AGENT}, timeout=DOWNLOAD_TIMEOUT, stream=True,
+                            allow_redirects=True) as response:
+                status = int(getattr(response, "status_code", 200))
+                if status in RETRYABLE_HTTP_STATUSES:
+                    if attempt < DOWNLOAD_MAX_ATTEMPTS:
+                        retry_after = response.headers.get("Retry-After", "")
+                        try:
+                            delay = min(8.0, max(0.5, float(retry_after)))
+                        except (TypeError, ValueError):
+                            delay = min(6.0, 0.75 * (2 ** (attempt - 1)))
+                        time.sleep(delay)
+                        continue
+                    raise RuntimeError(
+                        f"{label} failed because GitHub returned HTTP {status} after {DOWNLOAD_MAX_ATTEMPTS} attempts."
+                    )
+                response.raise_for_status()
+                if not _trusted_github_url(response.url):
+                    raise RuntimeError("GitHub redirected the download to an untrusted host.")
+                expected = int(response.headers.get("Content-Length") or asset.get("size") or 0)
+                received = 0
+                with temp.open("wb") as stream:
+                    for chunk in response.iter_content(1024 * 1024):
+                        if not chunk:
+                            continue
+                        received += len(chunk)
+                        if received > MAX_DOWNLOAD_BYTES:
+                            raise RuntimeError("The release asset exceeds the supported download size.")
+                        if expected and received > expected:
+                            raise RuntimeError("The downloaded asset exceeded its advertised size.")
+                        stream.write(chunk)
+                        if progress:
+                            progress(label, received, expected)
+                if expected and received != expected:
+                    raise requests.exceptions.ConnectionError(
+                        "The download ended before the complete GitHub asset was received."
+                    )
+            temp.replace(destination)
+            return
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError) as exc:
+            last_network_error = exc
+            temp.unlink(missing_ok=True)
+            if attempt < DOWNLOAD_MAX_ATTEMPTS:
+                time.sleep(min(6.0, 0.75 * (2 ** (attempt - 1))))
+                continue
+            break
+        except Exception:
+            temp.unlink(missing_ok=True)
+            raise
+
+    # Do not expose the signed release-assets URL (which contains a long-lived token)
+    # in the UI. The user needs a useful explanation, not hundreds of URL characters.
+    raise RuntimeError(
+        f"{label} could not connect to GitHub's release server after {DOWNLOAD_MAX_ATTEMPTS} attempts. "
+        "Check your internet connection and try again."
+    ) from last_network_error
 
 
 def parse_sha256_sidecar(data: bytes, expected_name=PACKAGE_ASSET) -> str:
@@ -420,27 +461,52 @@ def validate_release_archive(bundle_path: Path, expected_version: str) -> tuple[
         return manifest, verified
 
 
-def verify_downloaded_package(bundle: Path, checksum_file: Path, release: dict) -> tuple[dict, list[tuple[str, str]]]:
-    expected_sha = parse_sha256_sidecar(checksum_file.read_bytes())
+def _github_sha256(asset: dict) -> str | None:
+    """Return a validated SHA-256 published in GitHub's Release Asset API metadata."""
+    digest = str((asset or {}).get("digest") or "").strip().lower()
+    if not digest:
+        return None
+    match = re.fullmatch(r"sha256:([0-9a-f]{64})", digest)
+    if not match:
+        raise ValueError("GitHub returned an unsupported or malformed package digest.")
+    return match.group(1)
+
+
+def verify_downloaded_package(bundle: Path, checksum_file: Path | None, release: dict) -> tuple[dict, list[tuple[str, str]]]:
+    """Verify against GitHub's API digest, falling back to the detached sidecar if needed."""
+    github_sha = _github_sha256(release.get("package") or {})
+    sidecar_sha = None
+    if checksum_file is not None and checksum_file.is_file():
+        sidecar_sha = parse_sha256_sidecar(checksum_file.read_bytes())
+    expected_sha = github_sha or sidecar_sha
+    if not expected_sha:
+        raise ValueError("No trusted SHA-256 checksum is available for the Windows package.")
+    if github_sha and sidecar_sha and github_sha != sidecar_sha:
+        raise ValueError("The checksum sidecar does not match GitHub's published asset digest.")
+
     actual_sha = hashlib.sha256()
     with bundle.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             actual_sha.update(chunk)
     if actual_sha.hexdigest() != expected_sha:
         raise ValueError("The Windows package failed its published SHA-256 checksum.")
-    github_digest = str(release["package"].get("digest") or "")
-    if github_digest.startswith("sha256:") and github_digest.split(":", 1)[1].lower() != expected_sha:
-        raise ValueError("The package checksum does not match GitHub's asset digest.")
     return validate_release_archive(bundle, release["version"])
 
 
 def download_and_verify_release(release: dict, work_dir: Path, progress=None, session=None):
+    """Use the API-published digest where available, avoiding a second fragile download."""
     work_dir.mkdir(parents=True, exist_ok=True)
     bundle = work_dir / PACKAGE_ASSET
     checksum = work_dir / CHECKSUM_ASSET
-    _download_asset(release["checksum"], checksum, session=session, progress=progress, label="Downloading checksum")
-    _download_asset(release["package"], bundle, session=session, progress=progress, label="Downloading application")
-    manifest, verified = verify_downloaded_package(bundle, checksum, release)
+    has_api_digest = _github_sha256(release.get("package") or {}) is not None
+    if not has_api_digest:
+        # Older GitHub API responses may not include asset.digest; remain fail-closed
+        # and retrieve the detached checksum with the same retry protections.
+        _download_asset(release["checksum"], checksum, session=session, progress=progress,
+                        label="Downloading checksum")
+    _download_asset(release["package"], bundle, session=session, progress=progress,
+                    label="Downloading application")
+    manifest, verified = verify_downloaded_package(bundle, checksum if checksum.exists() else None, release)
     return bundle, manifest, verified
 
 
@@ -997,6 +1063,34 @@ def _copy_self_to_temp_and_run(arguments: list[str]) -> None:
 # ---------------------------------------------------------------------------
 # Setup window design (dark, DPI-aware). Pure presentation: no install logic.
 # ---------------------------------------------------------------------------
+def format_setup_failure(error: Exception) -> str:
+    """Turn low-level installer failures into concise, non-sensitive UI messages."""
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return ("Couldn't connect to GitHub's download server. This is usually temporary. "
+                "Check your internet connection, then choose Try again.\n\nNothing was installed.")
+    if isinstance(error, requests.exceptions.ReadTimeout):
+        return ("GitHub's download server stopped responding before the download finished. "
+                "Check your connection, then choose Try again.\n\nNothing was installed.")
+    if isinstance(error, requests.exceptions.SSLError):
+        return ("A secure connection to GitHub could not be established. Check your date, time, "
+                "network, or security software, then try again.\n\nNothing was installed.")
+    if isinstance(error, requests.exceptions.ConnectionError):
+        return ("The connection to GitHub's download server was interrupted. "
+                "Check your connection, then choose Try again.\n\nNothing was installed.")
+    if isinstance(error, requests.exceptions.HTTPError):
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if status in RETRYABLE_HTTP_STATUSES:
+            return ("GitHub's download service is temporarily unavailable. Please try again later. "
+                    "Nothing was installed.")
+    message = str(error).strip() or error.__class__.__name__
+    # Never show signed GitHub redirect URLs or their query-string credentials.
+    message = re.sub(r"https?://[^\s]+", "[download link hidden]", message)
+    message = re.sub(r"(?i)(sig|jwt|token|authorization)=([^&\s]+)", r"\1=[hidden]", message)
+    if len(message) > 520:
+        message = message[:517].rstrip() + "..."
+    return f"{message}\n\nNothing unverified was installed. You can safely try again."
+
+
 PALETTE = {
     "bg": "#0B1020", "surface": "#131A2E", "card": "#18213A", "border": "#26314F",
     "text": "#EEF2FF", "muted": "#9AA7C7", "accent": "#6C7BFF", "accent_hover": "#8591FF",
@@ -1191,13 +1285,32 @@ class _ThemedWindow(tk.Tk):
         return inner
 
     def finish_layout(self):
+        """Size the wizard inside the monitor work area, above the taskbar."""
         self.update_idletasks()
-        width = max(self._width, self.winfo_reqwidth())
-        height = self.winfo_reqheight()  # derived from content, so nothing is ever clipped
-        x = (self.winfo_screenwidth() - width) // 2
-        y = max(0, (self.winfo_screenheight() - height) // 2 - self.px(20))
+        screen_width = max(1, self.winfo_screenwidth())
+        screen_height = max(1, self.winfo_screenheight())
+        left, top, right, bottom = 0, 0, screen_width, screen_height
+        if os.name == "nt":
+            try:
+                class _RECT(ctypes.Structure):
+                    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+                rect = _RECT()
+                # SPI_GETWORKAREA excludes the Windows taskbar and docked toolbars.
+                if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                    left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+            except Exception:
+                pass
+        margin = self.px(20)
+        work_width = max(self.px(360), right - left)
+        work_height = max(self.px(420), bottom - top)
+        width = min(max(self._width, self.winfo_reqwidth()), work_width - margin)
+        height = min(self.winfo_reqheight(), work_height - margin)
+        x = left + max(0, (work_width - width) // 2)
+        y = top + max(0, (work_height - height) // 2)
         self.geometry(f"{width}x{height}+{x}+{y}")
-        self.minsize(width, height)
+        self.minsize(min(width, self._width), min(height, self.px(420)))
+        self.maxsize(width, height)
         self.apply_dark_titlebar()
 
 
@@ -1494,7 +1607,7 @@ class InstallerWizard(_ThemedWindow):
                 )
             self.after(0, lambda: self._success(version, webview_warning))
         except Exception as exc:
-            self.after(0, lambda error=str(exc): self._failure(error))
+            self.after(0, lambda error=exc: self._failure(error))
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -1523,7 +1636,7 @@ class InstallerWizard(_ThemedWindow):
         self.status_label.configure(fg=PALETTE["err"])
         self.status.set("Setup could not be completed")
         self.detail_label.configure(fg=PALETTE["text"])
-        self.progress_text.set(f"{error}\n\nNothing unverified was installed. You can safely try again.")
+        self.progress_text.set(format_setup_failure(error))
         self.install.configure(text="Try again", command=self.retry)
         self.set_button_enabled(self.install, True)
         self.set_button_enabled(self.cancel, True)
