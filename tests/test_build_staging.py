@@ -81,6 +81,7 @@ class ReleaseStagingTests(unittest.TestCase):
                 files = builder.collect_allowlisted_files(launcher, setup)
                 names = {rel for _, rel in files}
                 self.assertIn("app_data.py", names)
+                self.assertIn("history_sync.py", names)
                 self.assertIn("logo-pack/favicon.ico", names)
                 self.assertIn("logo-pack/color/logo-color-64.png", names)
                 self.assertIn("logo-pack/white/logo-white-64.png", names)

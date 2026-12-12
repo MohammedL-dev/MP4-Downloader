@@ -6,7 +6,7 @@
 * The release is created as a DRAFT, filled, verified, and only then published,
   so users never see a half-uploaded release.
 * GitHub creates the version tag automatically when the release is created.
-* --one-click auto-increments the patch version when needed, backs up/pushes the
+* --one-click asks before selecting the release version, backs up/pushes the
   source, rebuilds, and publishes the verified release.
 """
 from __future__ import annotations
@@ -250,6 +250,24 @@ def next_patch(version: str) -> str:
     return f"{major}.{minor}.{patch + 1}"
 
 
+def confirm_release_version(version_before: str, latest_version: str | None, ask=input) -> str:
+    """Choose a safe version and require explicit approval before changing files."""
+    if latest_version and vt(version_before) <= vt(latest_version):
+        proposed = next_patch(latest_version)
+    else:
+        # A locally configured version newer than GitHub is already the intended
+        # next release; do not skip an extra patch number unnecessarily.
+        proposed = version_before
+
+    if proposed != version_before:
+        prompt = f"Create new release version {version_before} -> {proposed}? [y/N]: "
+    else:
+        prompt = f"Publish version {proposed}? [y/N]: "
+    if ask(prompt).strip().lower() not in ("y", "yes"):
+        raise Stop("Cancelled. No version, source, build, or release files were changed.")
+    return proposed
+
+
 def run_one_click(args, root: Path = ROOT) -> int:
     """Safe one-click flow: version, build, source backup/push, then publish."""
     import struct
@@ -291,22 +309,20 @@ def run_one_click(args, root: Path = ROOT) -> int:
             stable_versions.append(tag_version)
     latest_version = max(stable_versions, key=vt) if stable_versions else None
 
-    version = version_before
-    if latest_version and vt(version) <= vt(latest_version):
-        version = next_patch(latest_version)
+    version = confirm_release_version(version_before, latest_version)
+    if version != version_before:
         write_version(root, version)
-        say(f"App version was already released or behind. Automatically updated {version_before} -> {version}.")
+        say(f"Updated app version: {version_before} -> {version}.")
     else:
-        say(f"Using app version {version}; it is newer than the latest stable release.")
+        say(f"Keeping app version {version}.")
 
     say(f"\n--- Building release {version} with Python {sys.version.split()[0]} ---")
     build = subprocess.run([sys.executable, str(root / "build_windows_release.py")], cwd=root, check=False)
     if build.returncode != 0:
         raise Stop("The release build failed. Source was not pushed and no release was published.")
 
-    # Release mode still enforces the allowlist, credential scan, outgoing-history
-    # audit, and push checks. It also requires explicit typed approval before
-    # untracking any already-tracked private or generated local-only files.
+    # The release-specific mode still enforces the existing allowlist, credential
+    # scan, outgoing-history audit, and push checks, but removes repetitive prompts.
     say("\n--- Source backup and GitHub push ---")
     backup = subprocess.run(
         [sys.executable, str(root / "git_backup_safety.py"), "--release-auto",

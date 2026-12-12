@@ -34,10 +34,10 @@ echo ============================================================
 echo.
 echo  Python command: %PYCMD%
 echo.
-echo   [1] ONE-CLICK RELEASE  (auto version, source backup, rebuild, publish)
+echo   [1] ONE-CLICK RELEASE  (asks before version bump, backup, rebuild, publish)
 echo   [2] Back up source to GitHub only
-echo   [3] Publish existing files in dist\ (no rebuild or version change)
-echo   [4] Rebuild, back up source, and publish using the current version
+echo   [3] Re-publish current version (NO version bump; users get no update)
+echo   [4] Rebuild and publish current version (NO version bump)
 echo   [5] Check existing release files without publishing (dry run)
 echo.
 choice /c 12345 /n /m "Choose 1-5: "
