@@ -22,6 +22,7 @@ opens by itself - solve it, it hides again.
 import argparse
 import hashlib
 import json
+import os
 import random
 import re
 import shutil
@@ -50,7 +51,7 @@ from witanime_dl import G, DLOG, log, status_line, clear_status, NonRetryable
 
 DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/124.0.0.0 Safari/537.36")
-CACHE_DIR = Path("index_cache")
+CACHE_DIR = Path(os.environ.get("WITDL_INDEX_CACHE") or "index_cache")
 CACHE_TTL = 24 * 3600
 
 
@@ -113,7 +114,7 @@ class Site:
         if self.ctx is not None:
             return
         from playwright.sync_api import sync_playwright
-        W.PROFILE_ROOT = "browser_profile_111477"
+        W.PROFILE_ROOT = os.environ.get("WITDL_PROFILE_IDX") or "browser_profile_111477"
         self.pw = sync_playwright().start()
         log("  starting the browser (needed for the robot check) ...")
         ctx, kind = W.launch_browser(self.pw, self.args.browser)
@@ -610,6 +611,8 @@ def save_browser_download(d, dest, expect_size=0):
     Only Playwright's own errors are translated: a closed browser/context -> BrowserClosed (the existing recovery path reopens it),
     a download the browser itself cancelled -> a clear per-episode failure. Anything else is a real bug and propagates."""
     tmp = dest.with_name(dest.name + ".part")
+    # Browser downloads cannot resume a stale partial file; remove it before a fresh save.
+    tmp.unlink(missing_ok=True)
     try:
         d.save_as(str(tmp))
     except PWError as e:
@@ -668,7 +671,14 @@ def fetch_file(site, it, dest):
     browser_native(site, url, dest, size)
 
 
-RESERVE = 300 * 1024 ** 2      # always leave this much free on the disk
+DEFAULT_RESERVE = 300 * 1024 ** 2
+
+
+def configured_reserve_bytes():
+    try:
+        return max(0, int(os.environ.get("WITDL_MIN_FREE_BYTES", DEFAULT_RESERVE)))
+    except (TypeError, ValueError):
+        return DEFAULT_RESERVE
 
 
 def run_download(args, plan, site):
@@ -677,6 +687,7 @@ def run_download(args, plan, site):
     items = plan["items"]
     template = plan.get("template", "{show} - S{season:02}E{episode:02}{ext}")
     layout = plan.get("layout", "flat")
+    reserve = max(0, int(plan.get("minimum_free_bytes", configured_reserve_bytes())))
     todo = []
     for it in items:
         v = ic.Variant(name=it["name"], url=it["url"], size=it.get("size", 0), season=it.get("season"),
@@ -722,8 +733,10 @@ def run_download(args, plan, site):
             except OSError:
                 free = None
             size = it.get("size", 0)
-            if free is not None and size and free - RESERVE < max(0, size - have_part):
-                log(f"[EP {tag}] not enough free space (needs {ic.fmt_size(size)}, free {ic.fmt_size(free)}) - stopping here.")
+            if free is not None and size and free - reserve < max(0, size - have_part):
+                reserve_label = ic.fmt_size(reserve) if reserve else "disabled"
+                log(f"[EP {tag}] not enough free space (needs {ic.fmt_size(size)}, free {ic.fmt_size(free)}, minimum reserve {reserve_label}) - stopping here.")
+                log("Change Settings > Minimum free disk space (set 0 MB to disable the reserve), or choose another download drive.")
                 for it2, f2, d2 in todo[pos:]:
                     if not already_have(f2, it2, d2):
                         results.append((ep_tag(it2), "NOSPACE", ""))
@@ -761,7 +774,9 @@ def run_download(args, plan, site):
             results.append((tag, "FAILED", "browser closed"))
         except OSError as e:
             if getattr(e, "errno", None) == 28 or "space" in str(e).lower():
-                log("  -> the disk is full - stopping here.")
+                reserve_label = ic.fmt_size(reserve) if reserve else "disabled"
+                log(f"  -> the disk is full - stopping here (configured minimum free space: {reserve_label}).")
+                log("Change Settings > Minimum free disk space, set it to 0 MB to disable the reserve, or choose another drive.")
                 for it2, f2, d2 in todo[pos:]:
                     if not already_have(f2, it2, d2):
                         results.append((ep_tag(it2), "NOSPACE", ""))
@@ -985,7 +1000,9 @@ def run_probe(args, site):
     say(f"cookies: {sorted(site.cookies)}")
     say("=> direct download " + ("MAY work" if "HTTP 206" in "\n".join(rep) else "does NOT work without the browser"))
     Path(args.out or ".").mkdir(parents=True, exist_ok=True)
-    (Path(args.out or ".") / "probe_report.txt").write_text("\n".join(rep), encoding="utf-8")
+    report_dir = Path(args.out) if args.out else Path(os.environ.get("WITDL_LOG_DIR") or ".")
+    report_dir.mkdir(parents=True, exist_ok=True)
+    (report_dir / "probe_report.txt").write_text("\n".join(rep), encoding="utf-8")
     return 0
 
 
@@ -1081,7 +1098,7 @@ def run():
                     log(f"S{c.season:02}E{c.episode or 0:02}  "
                         + (c.chosen.label() if c.chosen else "MISSING") + (f"   <- {'; '.join(c.flags)}" if c.flags else ""))
                 items += ic.plan_items(ch)
-            plan = {"show": data["show"], "out": args.out or "downloads", "items": items,
+            plan = {"show": data["show"], "out": args.out or os.environ.get("WITDL_DOWNLOADS_DIR") or "downloads", "items": items,
                     "template": args.template, "layout": args.layout}
             if args.dry_run:
                 log(f"\n(dry run) {len(items)} files, about {ic.fmt_size(sum(i['size'] for i in items))}")

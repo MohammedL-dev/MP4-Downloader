@@ -36,6 +36,11 @@ def shim():
     return SHIM, 200, {"Content-Type": "application/javascript"}
 
 
+@app.get("/logo-pack/<path:p>")
+def logo_files(p):
+    return send_from_directory(UI.parent / "logo-pack", p)
+
+
 @app.get("/<path:p>")
 def static_files(p):
     return send_from_directory(UI, p)

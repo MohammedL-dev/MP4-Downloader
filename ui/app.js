@@ -100,9 +100,9 @@ const S = {
   wit: { phase: 'idle', query: '', results: [], total: null, error: '', anime: null, opening: null, tok: 0, eps: [], sel: new Set(), spec: '', specNote: null, hint: 'Examples: 1-12 or 1,3,5-8', last: null, url: '', selTouched: false, related: null, relatedLoading: false, relatedToken: 0 },
   audio: {}, helper: null, handledHelper: 0, cooldowns: {},
   job: null, jobStarted: null, logSeq: 0, logText: '', lastStart: null, unseen: null, openWhy: new Set(), prevStatus: null,
-  smartProfile: null,
+  smartProfile: null, updateInfo: null,
   queue: [], watchlist: [], library: [], libraryCat: 'all', librarySearch: '', libraryMissingOnly: false,
-  libraryScanning: false, libraryScanError: '', libraryRequestId: 0, libraryTrigger: null, activeMissing: null,
+  libraryScanning: false, libraryScanError: '', libraryScanProgress: null, libraryAutoScanAttempted: false, libraryRequestId: 0, libraryTrigger: null, activeMissing: null,
   downloadActionPending: false, downloadActionMode: '',
   saveStatus: { state: 'saved', message: 'Saved' }, saveSeq: 0,
   wizardValidationSeq: 0, wizardValidation: { pending: false, valid: false, path: '' },
@@ -272,7 +272,7 @@ function updateMainSearchButton() {
   const busy = S.source === 'wit'
     ? S.wit.phase === 'searching'
     : (S.idx.tm.phase === 'searching' || !!(S.helper && S.helper.running && S.helper.kind !== 'langs'));
-  btn.disabled = busy;
+  btn.disabled = busy && S.source !== 'wit';   // WitAnime: stay clickable so a new search can replace a slow one
   btn.innerHTML = busy ? '<span class="spinner"></span>Searching' : `${icon('search', 'sm')}Search`;
   const clear = $('#mainClearSearch'); if (clear) clear.hidden = !($('#mainQuery')?.value || '').trim();
   const results = $('#mainResults'); if (results) results.setAttribute('aria-busy', String(busy));
@@ -788,16 +788,25 @@ function showId() {
   if (S.source === 'wit') return (S.wit.anime && S.wit.anime.slug) || witCheck().slug || '';
   return (S.idx.show && S.idx.show.show) || '';
 }
+function historyShowId() {
+  if (S.source === 'wit') return showId();
+  return (S.idx.show && (S.idx.show.url || S.idx.show.show)) || showId();
+}
+function legacyHistoryShowId() {
+  if (S.source === 'wit') return (S.wit.anime && (S.wit.anime.title || S.wit.anime.name)) || '';
+  return showId();
+}
 function showFolder() {
   const id = showId();
   if (!id) return '';
   return joinPath(S.source === 'wit' ? S.st.dir : S.st.dir_idx, id);
 }
 async function fetchShowHistory() {
-  const id = showId();
+  const id = historyShowId();
   if (!id) return false;
   S.history.loading = true;
-  const r = await call('get_show_history', S.source, id, showFolder() || null);
+  const legacyId = legacyHistoryShowId() || null;
+  const r = await call('get_show_history', S.source, id, showFolder() || null, legacyId);
   S.history.loading = false;
   if (!r || !r.ok) return false;
   const downloaded = r.downloaded_keys || r.history_keys || [];
@@ -815,8 +824,9 @@ function getEpisodeItems() {
       if (!Number.isFinite(num)) return null;
       const key = String(num);
       const onDisk = S.history.onDiskKeys.has(key);
-      const downloaded = !onDisk && S.history.downloadedKeys.has(key);
-      return { key, num, season: 1, episode: num, avail: true, title: '', onDisk, downloaded, unseen: !onDisk && !downloaded, size: 0, multi: false };
+      const inHistory = S.history.downloadedKeys.has(key);
+      const downloaded = !onDisk && inHistory;
+      return { key, num, season: 1, episode: num, avail: true, title: '', onDisk, inHistory, downloaded, unseen: !onDisk && !downloaded, size: 0, multi: false };
     }).filter(Boolean);
   }
   return (S.idx.eps || []).map(ep => {
@@ -826,9 +836,10 @@ function getEpisodeItems() {
     const key = String(ep.key != null ? ep.key : `${season}:${num}`);
     const histKeys = [key, `${season}:${num}`];
     const onDisk = histKeys.some(k => S.history.onDiskKeys.has(k));
-    const downloaded = !onDisk && histKeys.some(k => S.history.downloadedKeys.has(k));
+    const inHistory = histKeys.some(k => S.history.downloadedKeys.has(k));
+    const downloaded = !onDisk && inHistory;
     return { key, num, season, episode: num, avail: ep.available !== false, title: ep.title || '',
-      onDisk, downloaded, unseen: !onDisk && !downloaded, size: ep.size || 0, multi: !!ep.multi };
+      onDisk, inHistory, downloaded, unseen: !onDisk && !downloaded, size: ep.size || 0, multi: !!ep.multi };
   }).filter(Boolean);
 }
 function selectedEpisodeSet() {
@@ -912,6 +923,8 @@ function renderStorageAndEpisodes() {
   }
   const items = getEpisodeItems();
   const counts = episodeCounts(items);
+  const selectedHistoryCount = items.filter(it => isEpisodeSelected(it) && it.inHistory).length;
+  const hasHistory = items.some(it => it.inHistory);
   if (bar) {
     bar.innerHTML = `
       <div class="storage-stats-group">
@@ -973,6 +986,7 @@ function renderStorageAndEpisodes() {
         <button class="btn sm" data-act="selremaining" title="Select all episodes that were never downloaded">Select Remaining (${counts.unseen})</button>
         <button class="btn sm" data-act="selall">Select All</button>
         <button class="btn sm" data-act="clearsel">Clear Selection</button>
+        ${hasHistory ? `<button class="btn sm" data-act="unmarkselected" ${selectedHistoryCount ? '' : 'disabled'}>Unmark selected${selectedHistoryCount ? ` (${selectedHistoryCount})` : ''}</button>` : ''}
         <span class="grow"></span>
         <label class="muted small" for="epRangeInp">Custom range</label>
         <input id="epRangeInp" class="input sm" style="width:150px" placeholder="${esc(rangePlaceholder)}" value="${esc(S.source === 'wit' ? S.wit.spec : S.idx.spec)}" spellcheck="false" autocomplete="off">
@@ -1087,11 +1101,27 @@ async function applyEpisodeRange() {
   const missing = (r.missing || []).length;
   setRangeNote({ kind: missing ? 'warn' : 'ok', text: `${plural(keys.length, 'episode')} selected${missing ? `; ${missing} not available` : ''}.` });
 }
+async function unmarkSelectedHistory() {
+  const keys = getEpisodeItems().filter(it => isEpisodeSelected(it) && it.inHistory)
+    .map(it => S.source === 'wit' ? String(it.num) : `${it.season}:${it.num}`);
+  if (!keys.length) { toast('Select one or more episodes marked as downloaded previously.', 'info'); return; }
+  const yes = await confirmDialog({ title: `Unmark ${plural(keys.length, 'episode')}?`,
+    message: 'This removes only the selected episodes from download history; it does not delete files. Files still on disk will continue to be skipped, so move or delete those files before downloading them again.',
+    ok: 'Unmark episodes', danger: true });
+  if (!yes) return;
+  const id = historyShowId();
+  const r = await call('unmark_downloaded_episodes', S.source, id, keys, legacyHistoryShowId() || null);
+  if (!r || !r.ok) { toast((r && r.error) || 'Could not update download history.', 'err'); return; }
+  await fetchShowHistory();
+  renderStorageAndEpisodes();
+  toast(`${plural(keys.length, 'episode')} unmarked. Select them to download again.`, 'ok');
+}
+
 async function resetHistory() {
-  const id = showId(); if (!id) return;
+  const id = historyShowId(); if (!id) return;
   const ok = await confirmDialog({ title: 'Reset download history?', message: 'This forgets which episodes were downloaded for this show. Files already on disk are not deleted. The next batch will treat them as new again.', ok: 'Reset history', danger: true });
   if (!ok) return;
-  const r = await call('clear_show_history', S.source, id);
+  const r = await call('clear_show_history', S.source, id, legacyHistoryShowId() || null);
   if (!r.ok) { toast(r.error || 'Could not reset history.', 'err'); return; }
   S.history.downloadedKeys = new Set();
   S.wit.selTouched = false; S.idx.selTouched = false;
@@ -1277,6 +1307,7 @@ function showSeasonControl() {
   return `<select class="select" style="width:220px" data-act-change="scope" aria-label="Season">${opts.map(([v, l]) => `<option value="${v}" ${String(v) === cur ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
 }
 function langChip(v) {
+  if (v && v.combined) return '<span class="chip-lang known" title="Audio tracks may differ between selected episodes">Mixed</span>';
   const a = S.audio[v.id] || { state: 'pending', text: 'Not checked yet' };
   const tip = { unknown: 'The file does not say which language it has.', failed: 'Check refused.', checking: 'Reading audio track...', pending: '' }[a.state] || '';
   if (a.state === 'checking') return `<span class="chip-lang checking" title="${tip}"><span class="spinner"></span>Checking</span>`;
@@ -1291,13 +1322,16 @@ function renderVersions() {
     return;
   }
   box.innerHTML = `<div class="panel vtable"><div class="vhead"><span></span><span>Version</span><span>Audio</span><span>Episodes</span><span>Size</span></div><div class="vbody" id="releaseVersionRadioGroup" role="radiogroup" aria-label="Release version">${I.versions.map(v => {
-    const res = v.resolution ? v.resolution + 'p' : 'Unknown', det = [v.codec, v.container, v.group].filter(Boolean).join(' · '), checked = I.vid === v.id;
-    return `<button type="button" class="vrow" role="radio" tabindex="${checked ? 0 : -1}" aria-label="Select ${res} release ${esc(v.source || '')}" aria-checked="${checked}" data-act="version" data-id="${esc(v.id)}"><span class="radio"></span>
-      <span class="vmain"><span class="l1"><span class="res">${res}</span> ${esc(v.source || '')}</span><span class="l2">${esc(det) || '&nbsp;'}</span></span>
+    const combined = !!v.combined;
+    const res = combined ? 'Combined' : (v.resolution ? v.resolution + 'p' : 'Unknown');
+    const det = combined ? 'Best available file per episode · multiple release groups' : [v.codec, v.container, v.group].filter(Boolean).join(' · ');
+    const checked = I.vid === v.id;
+    return `<button type="button" class="vrow ${combined ? 'combined' : ''}" role="radio" tabindex="${checked ? 0 : -1}" aria-label="Select ${combined ? 'combined files from multiple releases' : res + ' release ' + esc(v.source || '')}" aria-checked="${checked}" data-act="version" data-id="${esc(v.id)}"><span class="radio"></span>
+      <span class="vmain"><span class="l1"><span class="res">${res}</span> ${combined ? '<span class="pill accent">Mix releases</span>' : esc(v.source || '')}</span><span class="l2">${esc(det) || '&nbsp;'}</span></span>
       <span class="vcell" data-lang="${esc(v.id)}">${langChip(v)}</span>
-      <span class="vcell"><div class="l1">${v.episodes} of ${I.total}</div><div class="l2">${v.complete ? 'All episodes' : `<span style="color:var(--warn)">Incomplete</span> &middot; ${esc(v.coverage)}`}</div></span>
+      <span class="vcell"><div class="l1">${v.episodes} of ${I.total}</div><div class="l2">${v.complete ? (combined ? 'All found episodes' : 'All episodes') : `<span style="color:var(--warn)">Incomplete</span> &middot; ${esc(v.coverage)}`}</div></span>
       <span class="vcell"><div class="l1">${v.avg_text ? '≈ ' + esc(v.avg_text) + ' each' : 'Size unknown'}</div><div class="l2">${v.total_text ? esc(v.total_text) + ' in total' : ''}</div></span></button>`;
-  }).join('')}</div></div>`;
+  }).join('')}</div></div>${I.versions.some(v => v.combined) ? '<p class="muted small" style="margin:8px 4px 0">Combined uses the best available file for each episode across releases. Episodes that do not exist in any release are left out.</p>' : ''}`;
 }
 function updateLangChips() {
   $$('[data-lang]').forEach(el => {
@@ -1321,7 +1355,13 @@ function renderSmartProfileBox() {
   if (!box) return;
   if (!sp || !sp.chosen_id) { box.innerHTML = ''; return; }
   const profName = (sp.profile || 'balanced').toUpperCase();
-  const alts = sp.alternatives && sp.alternatives.length ? `<div class="sp-alt" style="margin-top:4px;font-size:12px;color:var(--muted)"><b>Alternatives:</b> ${esc(sp.alternatives.join(' · '))}</div>` : '';
+  const alternativeLabels = (sp.alternatives || []).map(item => {
+    if (typeof item === 'string') return item;
+    if (!item || typeof item !== 'object') return '';
+    const label = item.label || item.name || item.id || 'Alternative';
+    return [label, item.reason].filter(Boolean).join(' — ');
+  }).filter(Boolean);
+  const alts = alternativeLabels.length ? `<div class="sp-alt" style="margin-top:4px;font-size:12px;color:var(--muted)"><b>Alternatives:</b> ${alternativeLabels.map(esc).join(' · ')}</div>` : '';
   box.innerHTML = `
     <div class="smart-profile-box" style="margin-bottom:14px">
       <div class="sp-header" style="display:flex;align-items:center;margin-bottom:8px">
@@ -1466,9 +1506,9 @@ function renderReview() {
       R('Saved to', esc(c.valid ? base + sep + c.slug : base), '') + (S.st.links_only ? R('Mode', 'Collect links only', 'Nothing will be downloaded') : '');
   } else {
     const I = S.idx, v = I.versions.find(x => x.id === I.vid), s = I.summary;
-    const ver = v ? `${v.resolution ? v.resolution + 'p' : ''} ${esc(v.source || '')} ${esc(v.codec || '')}`.trim() : '';
+    const ver = v ? (v.combined ? 'Combined across releases' : `${v.resolution ? v.resolution + 'p' : ''} ${esc(v.source || '')} ${esc(v.codec || '')}`.trim()) : '';
     const subText = I.subLangs && I.subLangs.length ? esc(subSelectedNames() || I.subLangs.join(', ')) : 'None selected';
-    h = R('Show', I.show ? esc(I.show.show) : '') + R('Source', '111477') + R('Version', ver, v ? esc([v.container, v.group].filter(Boolean).join(' · ')) : '') +
+    h = R('Show', I.show ? esc(I.show.show) : '') + R('Source', '111477') + R('Version', ver, v ? esc(v.combined ? 'Best available file per episode; source release may vary' : [v.container, v.group].filter(Boolean).join(' · ')) : '') +
       R('Episodes', esc(idxSelectionText())) + R('Estimated size', s && s.size ? '≈ ' + esc(fmtSize(s.size)) : (s && s.files ? 'Not available' : ''), '') +
       R('Subtitles', subText, I.subLangs && I.subLangs.length ? 'Downloaded with the episodes' : '') +
       R('Saved to', esc(idxDest()), '') + (S.st.idx_links_only ? R('Mode', 'Collect links only', 'Nothing will be downloaded') : '');
@@ -1586,6 +1626,36 @@ async function retryLast() {
   const r = await call(l.src === 'wit' ? 'wit_start' : 'idx_start', o);
   if (!r.ok) { toast(r.error || 'Could not start.', 'err', 7000); return; }
   S.logSeq = 0; S.logText = ''; S.jobStarted = null; S.openWhy.clear(); await pollNow();
+}
+async function retryEpisodes(ids, button) {
+  const last = S.lastStart;
+  if (!last || !Array.isArray(ids) || !ids.length) { toast('The original download selection is no longer available. Select the show and episodes again.', 'warn'); return; }
+  if (S.job && S.job.status === 'running') { toast('A download is already running. Stop it or wait for it to finish.', 'warn'); return; }
+  const o = { ...last.o };
+  if (last.src === 'wit') {
+    const eps = [...new Set(ids.map(x => Number(String(x).match(/\d+/)?.[0])).filter(n => Number.isInteger(n) && n > 0))].sort((a,b) => a-b);
+    if (!eps.length) { toast('Could not identify the selected episode numbers.', 'err'); return; }
+    o.episodes = eps; o.mode = 'range'; o.start = eps[0]; o.end = eps[eps.length - 1];
+  } else {
+    const keys = ids.map(id => { const m = String(id).match(/S(\d+)E(\d+)/i); return m ? `${Number(m[1])}:${Number(m[2])}` : null; }).filter(Boolean);
+    if (!keys.length) { toast('Could not identify the selected season and episode numbers.', 'err'); return; }
+    o.keys = [...new Set(keys)];
+  }
+  const oldLabel = button && button.textContent;
+  if (button) { button.disabled = true; button.textContent = 'Retrying…'; }
+  try {
+    let r = await call(last.src === 'wit' ? 'wit_start' : 'idx_start', o);
+    if (r && !r.ok && r.code === 'low_space') {
+      const yes = await confirmDialog({ title: 'Not enough free space', message: r.error, ok: 'Continue anyway' });
+      if (yes) { o.accept_low_space = true; r = await call('idx_start', o); }
+    }
+    if (!r || !r.ok) { toast((r && r.error) || 'Could not retry the selected episodes.', 'err', 7000); return; }
+    S.lastStart = { src: last.src, o };
+    S.logSeq = 0; S.logText = ''; S.jobStarted = null; S.openWhy.clear();
+    await pollNow(); go('downloads');
+  } finally {
+    if (button && button.isConnected) { button.disabled = false; button.textContent = oldLabel || 'Retry'; }
+  }
 }
 async function renderQueue() {
   const box = $('#queuePage');
@@ -1707,7 +1777,7 @@ async function renderWatchlist() {
         <div class="media-card">
           <div class="poster">
             <span class="ph">${icon(item.source === 'wit' ? 'play' : 'tv', 'xl')}</span>
-            ${item.poster_url ? `<img data-remote="${esc(item.poster_url)}" alt="">` : ''}
+            ${item.poster_url ? `<img data-remote="${esc(item.poster_url)}" data-kind="${String(item.poster_url).includes('image.tmdb.org') ? 'tmdb' : 'wit'}" alt="Poster for ${esc(item.title)}">` : ''}
             <span class="badge ${item.source}">${esc(item.source === 'wit' ? 'WitAnime' : '111477')}</span>
             ${hasNew ? `<span class="pill ok" style="position:absolute;top:8px;right:8px;font-size:10px;font-weight:700">NEW</span>` : ''}
           </div>
@@ -1790,7 +1860,7 @@ function updateLibraryToolbar() {
     scan.innerHTML = S.libraryScanning ? '<span class="spinner sm"></span>Scanning…' : `${icon('rotate', 'sm')}Rescan Folders`;
   }
   const status = $('#libScanStatus');
-  if (status) status.textContent = S.libraryScanning ? 'Scanning your download folders… Your existing library remains available.' : '';
+  if (status) { const n = S.libraryScanProgress && Number(S.libraryScanProgress.scanned_files || 0); status.textContent = S.libraryScanning ? `Scanning your download folders… ${n ? `${n.toLocaleString()} video files checked.` : 'Your existing library remains available.'}` : ''; }
   $$('#libPills [data-cat]').forEach(btn => {
     const active = btn.dataset.cat === S.libraryCat;
     btn.classList.toggle('active', active);
@@ -1863,6 +1933,14 @@ async function renderLibrary(requestId = null) {
     return;
   }
   S.library = r.items || [];
+  // The library is useful immediately: on its first visit, automatically index
+  // the current download destinations when there is no saved library yet.
+  if (!S.library.length && !S.librarySearch && S.libraryCat === 'all' &&
+      !S.libraryAutoScanAttempted && !S.libraryScanning) {
+    S.libraryAutoScanAttempted = true;
+    await runLibraryScan(true);
+    return;
+  }
   let filtered = S.library;
   if (S.libraryMissingOnly) filtered = filtered.filter(x => (x.missing_count || 0) > 0);
   renderLibraryCards(filtered);
@@ -1872,6 +1950,54 @@ async function renderLibrary(requestId = null) {
   const status = $('#libScanStatus');
   if (status && !S.libraryScanning) status.textContent = `${plural(filtered.length, 'title')} shown`;
 }
+async function runLibraryScan(silent = false) {
+  if (S.libraryScanning) return;
+  S.libraryAutoScanAttempted = true;
+  S.libraryScanning = true;
+  S.libraryScanError = '';
+  S.libraryScanProgress = null;
+  updateLibraryToolbar();
+  const results = $('#libResults');
+  if (results) results.setAttribute('aria-busy', 'true');
+  if (!silent) toast('Scanning library folders…', 'info', 3000);
+
+  try {
+    const started = await call('library_scan');
+    if (!started || started.ok !== true) {
+      throw new Error((started && started.error) || 'Could not start the library scan.');
+    }
+
+    const deadline = Date.now() + 15 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 400));
+      const status = await call('library_status');
+      if (!status || status.ok !== true) {
+        throw new Error((status && status.error) || 'Could not read the library scan status.');
+      }
+      S.libraryScanProgress = status.progress || null;
+      updateLibraryToolbar();
+      if (!status.scanning) {
+        if (status.error || (status.result && status.result.ok === false)) {
+          throw new Error(status.error || status.result.error || 'The library scan failed.');
+        }
+        const found = Number((status.result && status.result.found_items) || 0);
+        S.libraryScanError = '';
+        if (!silent) toast(`Library scan complete: ${found} ${found === 1 ? 'title' : 'titles'} found.`, 'ok');
+        break;
+      }
+    }
+    if (Date.now() >= deadline) throw new Error('The library scan is taking too long. You can retry it.');
+  } catch (error) {
+    S.libraryScanError = String(error && error.message ? error.message : error);
+    if (!silent) toast(S.libraryScanError, 'err');
+  } finally {
+    S.libraryScanning = false;
+    S.libraryScanProgress = null;
+    updateLibraryToolbar();
+    await renderLibrary();
+  }
+}
+
 const debouncedLibrarySearch = debounce(token => renderLibrary(token), 280);
 async function showLibraryDetail(itemId) {
   const trigger = document.activeElement;
@@ -1934,7 +2060,7 @@ function epRow(e, j) {
         <div class="safety-badge" style="margin-bottom:8px"><svg class="i sm"><use href="#i-shield"/></svg> ${esc(err.safety || 'Your files are safe.')}</div>
         <div class="error-action-row" style="margin-top:6px;padding-top:6px">
           <div class="error-action-text"><svg class="i sm"><use href="#i-info"/></svg> <b>Next step:</b> ${esc(err.action || 'Try retrying or choose another server.')}</div>
-          ${err.can_retry !== false ? `<button class="btn sm primary" data-act="retry" aria-label="Retry download for ${esc(episodeName)}" style="margin-left:auto">${icon('rotate', 'sm')}Retry</button>` : ''}
+          ${err.can_retry !== false ? `<button class="btn sm primary" data-act="retryepisode" data-id="${esc(e.id)}" aria-label="Retry download for ${esc(episodeName)}" style="margin-left:auto">${icon('rotate', 'sm')}Retry</button>` : ''}
         </div>
         ${err.technical ? `
           <details class="error-diagnostics" style="margin-top:8px">
@@ -2152,9 +2278,12 @@ function renderDownloads() {
     if (pill.textContent !== pt) pill.textContent = pt;
   }
 
+  const failedEpisodes = (j.episodes || []).filter(e => ['failed', 'attention', 'stopped'].includes(e.status));
+  const retryFailedButton = (!running && failedEpisodes.length && S.lastStart)
+    ? `<button class="btn primary" data-act="retryallfailed">${icon('rotate', 'sm')}Retry all failed (${failedEpisodes.length})</button>` : '';
   const acts = running
     ? `<button class="btn" data-act="togglebrowser">${icon('monitor', 'sm')}${j.browser_visible ? 'Hide' : 'Show'} browser</button><button class="btn" data-act="openfolder">${icon('folder-open', 'sm')}Open folder</button><button class="btn danger" data-act="stop">${icon('stop', 'sm')}Stop</button>`
-    : `<button class="btn" data-act="openfolder">${icon('folder-open', 'sm')}Open download folder</button><button class="btn primary" data-act="retry">${icon('rotate', 'sm')}Run again</button><button class="btn" data-act="nav" data-to="new">${icon('plus', 'sm')}New download</button>`;
+    : `<button class="btn" data-act="openfolder">${icon('folder-open', 'sm')}Open download folder</button>${retryFailedButton}<button class="btn" data-act="retry">${icon('rotate', 'sm')}Run again</button><button class="btn" data-act="nav" data-to="new">${icon('plus', 'sm')}New download</button>`;
   setHtmlIfChanged($('#dlActions'), acts);
 
   let cur = '';
@@ -2304,6 +2433,23 @@ function renderServerSettingsRows(focus = null) {
     if (target) target.focus({ preventScroll: true });
   }
 }
+async function refreshMinimumFreeSpaceInfo() {
+  const node = $('#minimumFreeSpaceInfo');
+  if (!node) return;
+  node.textContent = 'Checking download drives…';
+  const paths = [
+    ['111477', S.st.dir_idx || ''],
+    ['WitAnime', S.st.dir || '']
+  ].filter(([, path]) => !!path);
+  const results = await Promise.all(paths.map(async ([label, path]) => [label, await call('disk_space_info', path)]));
+  if (!node.isConnected) return;
+  const valid = results.filter(([, r]) => r && r.ok);
+  const failed = results.filter(([, r]) => !r || !r.ok);
+  const parts = valid.map(([label, r]) => `${label}: ${r.free_label}`);
+  if (failed.length) parts.push(`${failed.map(([label]) => label).join(', ')}: unavailable`);
+  node.textContent = parts.length ? `Currently free — ${parts.join(' · ')}` : 'Free space is unavailable for the configured folders.';
+  node.classList.toggle('error-text', valid.length === 0);
+}
 function renderSettings() {
   const st = S.st, root = $('#setPage'), scroll = root && root.closest('.scroll');
   const previousScroll = scroll ? scroll.scrollTop : 0;
@@ -2359,6 +2505,7 @@ function renderSettings() {
       <h2>Limited Storage &amp; Batch Downloads</h2>
       <div class="panel">
         ${row('Batch size', 'How many unseen episodes the “Select Next Batch” button picks at a time.', `<input class="input sm num short" type="number" min="1" max="100" step="1" data-set="batch_size" data-num="1:100" value="${esc(st.batch_size || 7)}" aria-label="Batch size">`)}
+        ${row('Minimum free disk space', 'Keep this much free on the 111477 download drive before starting a file. Enter 0 MB to disable the reserve.', `<div class="min-free-setting"><input class="input sm num short" type="number" min="0" max="1048576" step="1" data-set="minimum_free_disk_space_mb" data-num="0:1048576" value="${esc(st.minimum_free_disk_space_mb ?? 300)}" aria-label="Minimum free disk space in megabytes"><span class="muted small">MB (0 = disabled)</span><span id="minimumFreeSpaceInfo" class="muted small" role="status" aria-live="polite">Checking download drive…</span></div>`)}
         <div class="row"><div class="txt"><div class="desc">Episodes already on disk are marked green. Episodes downloaded before and deleted are marked blue. The next batch skips both so you can work through a large show without running out of space.</div></div></div>
       </div>
     </div>
@@ -2429,6 +2576,7 @@ function renderSettings() {
   associateSettingsLabels();
   updateSettingsDependencies();
   renderSaveStatus();
+  refreshMinimumFreeSpaceInfo();
   [...root.querySelectorAll('details')].forEach((d, i) => { if (i < previousDetails.length) d.open = previousDetails[i]; });
   if (scroll) scroll.scrollTop = previousScroll;
   if (focusInfo) {
@@ -2504,6 +2652,23 @@ function setCredentialStatus(id, message, kind = '') {
 // ---------------------------------------------------------------------------------------- events
 const actions = {
   nav: el => go(el.dataset.to),
+  async updateinstall(el) {
+    if (!S.updateInfo || el.dataset.pending === 'true') return;
+    el.disabled = true; el.dataset.pending = 'true'; el.textContent = 'Preparing update…';
+    const r = await call('update_install', S.updateInfo);
+    if (!r || !r.ok) {
+      el.disabled = false; delete el.dataset.pending; el.textContent = 'Update now';
+      toast((r && r.error) || 'The update could not be prepared.', 'err', 6000);
+      return;
+    }
+    toast(`Installing WitAnime ${r.version}. The app will close and reopen automatically.`, 'ok', 5000);
+  },
+  async updatedismiss() {
+    const version = S.updateInfo && S.updateInfo.latest_version;
+    if (version) await call('update_dismiss', version);
+    S.updateInfo = null;
+    const box = $('#updateBanner'); if (box) box.hidden = true;
+  },
   witcard: el => witPick(+el.dataset.i),
   witchange: () => clearActiveShow(),
   witretry: () => witSearch(),
@@ -2562,6 +2727,9 @@ const actions = {
   async togglebrowser() { const r = await call('toggle_browser'); if (!r.ok) toast(r.error, 'err'); },
   async openfolder() { const r = await call('open_folder', S.job ? S.job.dest : S.st[destKey()]); if (!r.ok) toast(r.error || 'Could not open the folder.', 'err'); },
   retry: retryLast,
+  retryepisode: el => retryEpisodes([el.dataset.id], el),
+  retryallfailed: el => retryEpisodes((S.job && S.job.episodes || []).filter(e => ['failed', 'attention', 'stopped'].includes(e.status)).map(e => e.id), el),
+  unmarkselected: unmarkSelectedHistory,
   async playfile(el) {
     const p = el.dataset.path;
     if (p) { const r = await call('open_file', p); if (!r.ok) toast(r.error || 'Could not open media file.', 'err'); }
@@ -2681,20 +2849,7 @@ const actions = {
   },
 
   // Library
-  async libscan(el) {
-    if (S.libraryScanning) return;
-    S.libraryScanning = true; updateLibraryToolbar();
-    const results = $('#libResults'); if (results) results.setAttribute('aria-busy', 'true');
-    toast('Scanning library folders…', 'info', 3000);
-    try {
-      const r = await call('library_scan');
-      if (r && r.ok) { S.libraryScanError = ''; toast(`Library scan complete: ${r.found_items || 0} shows/movies found.`, 'ok'); }
-      else { S.libraryScanError = (r && r.error) || 'Library scan failed. Your existing library is unchanged.'; toast(S.libraryScanError, 'err'); }
-    } finally {
-      S.libraryScanning = false; updateLibraryToolbar();
-      await renderLibrary();
-    }
-  },
+  async libscan() { return runLibraryScan(false); },
   libdetail: el => { S.libraryTrigger = el; showLibraryDetail(el.dataset.id); },
   libcat: el => { S.libraryCat = el.dataset.cat; renderLibrary(); },
   libclearsearch: () => { S.librarySearch = ''; const input = $('#libSearch'); if (input) { input.value = ''; input.focus(); } renderLibrary(); },
@@ -2805,6 +2960,7 @@ document.addEventListener('change', async e => {
       if (S.screen === 'new') renderStorageAndEpisodes();
     }
     if (key === 'dir' || key === 'dir_idx') checkDestSoon();
+    if (key === 'dir' || key === 'dir_idx' || key === 'minimum_free_disk_space_mb') refreshMinimumFreeSpaceInfo();
     if (key === 'quality' || key === 'allow_lower' || key === 'profile') renderReview();
     if (S.screen === 'settings' && key === 'unzip') updateSettingsDependencies();
     if (S.screen === 'settings' && key === 'ms_auto_refresh') { /* value is reflected directly by the focused checkbox */ }
@@ -3229,6 +3385,26 @@ async function poll() {
   pollTimer = setTimeout(poll, delay);
 }
 
+// ---------------------------------------------------------------------------------------- updates
+function showUpdateBanner(info) {
+  const box = $('#updateBanner');
+  if (!box || !info || !info.available) return;
+  S.updateInfo = info;
+  const notes = String(info.release_notes || '').trim();
+  const summary = notes ? notes.split(/\r?\n/).filter(Boolean).slice(0, 2).join(' · ') : 'A newer version is ready to install.';
+  box.hidden = false;
+  box.innerHTML = `<div class="update-copy"><b>${icon('download', 'sm')} WitAnime ${esc(info.latest_version)} is available</b><span>${esc(summary)}</span></div>
+    <div class="update-actions"><button class="btn primary sm" data-act="updateinstall">Update now</button><button class="btn ghost sm" data-act="updatedismiss">Later</button></div>`;
+}
+async function checkForUpdates() {
+  const r = await call('update_check');
+  if (r && r.ok && r.available) showUpdateBanner(r);
+  else if (r && r.ok && r.configured === false) {
+    // The code is ready, but a public release repository still needs to be configured by the maintainer.
+    const el = $('#updateBanner'); if (el) el.hidden = true;
+  }
+}
+
 // ---------------------------------------------------------------------------------------- init
 async function init() {
   const r = await call('get_state');
@@ -3259,6 +3435,7 @@ async function init() {
   call('watchlist_list').then(res => { if (res.ok) { S.watchlist = res.items || []; updateDot(); } });
 
   poll();
+  setTimeout(checkForUpdates, 1200);
 }
 if (window.pywebview && window.pywebview.api) init();
 else window.addEventListener('pywebviewready', init, { once: true });

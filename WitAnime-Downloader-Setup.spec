@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['C:/Users/Hajar/OneDrive/Documents/watch/anime/test/WitAnime-Downloader/installer_gui.py'],
+    ['installer_gui.py'],
     pathex=[],
     binaries=[],
     datas=[],
@@ -35,5 +35,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['C:/Users/Hajar/OneDrive/Documents/watch/anime/test/WitAnime-Downloader/ui/icon.ico'],
+    icon=['ui/icon.ico'],
 )

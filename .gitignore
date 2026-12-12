@@ -1,41 +1,138 @@
-# Byte-compiled / optimized / cache files
+# Python caches and bytecode
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
-test_results/
-test_data/
+.mypy_cache/
+.ruff_cache/
 
-# Bundled runtimes and browsers (do not commit to GitHub)
-python/
-browsers/
-browser_profile/
-browser_profile_111477/
-
-# Database and local state
-*.db
-*.db-wal
-*.db-shm
-cooldown_state.json
-session.json
-settings.json
-plan_111477.json
-setup_done.flag
-
-# Archives and logs
-*.rar
-*.zip
-*.tar.gz
-*.log
-*.tmp
-
-# Cache and downloads
-index_cache/
-downloads/
-
-# Secrets / local configs
-tmdb_config.json
-
-# IDEs
+# Local environments and development tooling
+.venv/
+venv/
+env/
+ENV/
 .vscode/
 .idea/
+
+# Private configuration, authentication and application state
+PROGRESS_HANDOVER.md
+.env
+.env.*
+.envrc
+*.env
+settings.json
+session.json
+tmdb_config.json
+cooldown_state.json
+plan_111477.json
+setup_done.flag
+witanime_media.db
+witanime_media.db-*
+*.db
+*.sqlite
+*.sqlite3
+cookies.txt
+cookies.sqlite
+*cookie*
+*token*
+*secret*
+*credential*
+*.credentials
+.npmrc
+.pypirc
+id_rsa*
+id_ed25519*
+id_ecdsa*
+
+# User browser profiles, caches and downloaded content
+browser_profile/
+browser_profile_*/
+index_cache/
+downloads/
+backups/
+logs/
+*.log
+*.tmp
+*.temp
+
+# Local archives, screenshots and temporary exports
+*.zip
+*.rar
+*.7z
+*.tar
+*.tar.gz
+*.bak
+*.old
+*.orig
+*.patch
+*.mkv
+*.mp4
+*.avi
+*.mov
+*.wmv
+*.m4v
+*.mpeg
+*.mpg
+*.webm
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.wav
+*.ogg
+*.diff
+*.dump
+*.sql
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-journal
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.ppk
+*.p8
+*.kdbx
+
+# Build outputs and binary application artifacts (release assets are built separately)
+build/
+dist/
+release-staging/
+release-build-work/
+*.spec.bak
+*.exe
+*.msi
+*.pyd
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.dll
+
+# Embedded runtime/browser bundles are only included in the release ZIP, never source Git
+python/
+browsers/
+
+# Tool outputs
+coverage.xml
+htmlcov/
+test_results/
+qa/reports/
+qa/artifacts/
+qa/results/
+screenshots/
+screen-shots/
+captures/
+recordings/
+
+# Obsolete machine-specific uninstall build spec (contains local paths)
+uninstall.spec

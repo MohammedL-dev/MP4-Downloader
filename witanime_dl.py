@@ -93,10 +93,11 @@ BROWSER_DEFAULT_ORDER = ["chromium", "msedge", "chrome", "brave"]
 BROWSER_LABEL = {"chromium": "built-in Chromium", "msedge": "Microsoft Edge",
                  "chrome": "Google Chrome", "brave": "Brave"}
 
-PROFILE_ROOT = "browser_profile"   # other sources (index_dl.py) use their own folder
+PROFILE_ROOT = os.environ.get("WITDL_PROFILE_WIT") or "browser_profile"   # per-user browser profile
 
 # Shared state
 G = types.SimpleNamespace(ctx=None, main=None, args=None,
+                          popups={},           # page -> when we first saw it (ad windows are closed after a short grace period)
                           hidden_mode=False,   # keep the browser window out of sight?
                           shown=True,          # is the window on-screen right now?
                           forced=False,        # did the user ask to see it (don't auto-hide)?
@@ -304,12 +305,14 @@ def pause(sec, pg=None):
     new-tab detection).
     """
     process_cmds()
+    reap_ad_popups()
     ms = int(sec * 1000)
     for cand in (pg, G.main):
         if cand is None:
             continue
         try:
             cand.wait_for_timeout(ms)
+            reap_ad_popups()
             return
         except Exception:
             continue
@@ -344,6 +347,59 @@ def is_ad_url(url, server=None):
     if server and server in u:
         return False
     return True
+
+
+# Ad pages like to take over the whole screen (requestFullscreen). The downloader never needs fullscreen,
+# so every page and frame in the browser is told that it is not allowed.
+NO_FULLSCREEN_JS = """(() => {
+  const deny = function () { return Promise.reject(new TypeError('Fullscreen is not allowed')); };
+  for (const name of ['requestFullscreen', 'webkitRequestFullscreen', 'webkitRequestFullScreen',
+                      'mozRequestFullScreen', 'msRequestFullscreen']) {
+    try { Object.defineProperty(Element.prototype, name, {value: deny, configurable: true, writable: true}); } catch (e) {}
+  }
+  try { Object.defineProperty(Document.prototype, 'fullscreenEnabled', {get: () => false, configurable: true}); } catch (e) {}
+  try { Object.defineProperty(Document.prototype, 'webkitFullscreenEnabled', {get: () => false, configurable: true}); } catch (e) {}
+})();"""
+
+AD_GRACE_SECONDS = 3          # a new window may still be redirecting to the real page; judge it after this long
+
+
+def reap_ad_popups():
+    """Close ad windows right away instead of waiting for the next clean_ads() checkpoint.
+
+    Runs from pause(), so it also works during long waits (countdowns, downloads). It only closes a window that has
+    settled on an address that is neither WitAnime nor one of the file hosts this program uses, so a real download
+    page is never touched. Returns how many windows were closed.
+    """
+    ctx = G.ctx
+    if ctx is None:
+        return 0
+    now, closed = time.time(), 0
+    keep = parked_tabs()
+    try:
+        pages = list(ctx.pages)
+    except Exception:
+        return 0
+    for p in pages:
+        try:
+            if p is G.main or p in keep or p.is_closed():
+                G.popups.pop(p, None)
+                continue
+            first_seen = G.popups.setdefault(p, now)
+            if now - first_seen < AD_GRACE_SECONDS:
+                continue
+            url = (p.url or "").lower()
+            if url in ("", "about:blank") or any(h in url for h in LOG_HOSTS):
+                continue
+            DLOG(f"closing ad window: {url[:150]}")
+            p.close()
+            G.popups.pop(p, None)
+            closed += 1
+        except Exception:
+            continue
+    if closed:
+        focus_page(G.main)
+    return closed
 
 
 def parked_tabs():
@@ -1933,7 +1989,7 @@ def run():
     if args.end is not None and args.end < start:
         sys.exit(f"--end ({args.end}) must not be smaller than the first episode ({start}).")
 
-    out = Path(args.out) if args.out else Path("downloads") / slug
+    out = Path(args.out) if args.out else Path(os.environ.get("WITDL_DOWNLOADS_DIR") or "downloads") / slug
     try:
         out.mkdir(parents=True, exist_ok=True)
         probe = out / ".write_test"
@@ -1966,8 +2022,10 @@ def run():
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             G.ctx, G.main = ctx, page
             ctx.route(AD_ROUTE_RE, lambda route: route.abort())
+            ctx.add_init_script(NO_FULLSCREEN_JS)
 
             def watch(p):
+                G.popups.setdefault(p, time.time())
                 p.on("download", lambda d: downloads.append(d))
                 p.on("dialog", lambda d: _accept(d))
                 attach_debug_listeners(p)
@@ -2147,7 +2205,7 @@ def main():
         print("The details were saved in crash.log - please send that file to the person who gave you "
               "this program.", flush=True)
         try:
-            Path("crash.log").write_text(tb, encoding="utf-8")
+            (Path(os.environ.get("WITDL_LOG_DIR") or ".") / "crash.log").write_text(tb, encoding="utf-8")
         except OSError:
             pass
         sys.exit(1)

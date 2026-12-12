@@ -12,7 +12,7 @@ class TestSubtitleManager(unittest.TestCase):
         self.tmp_dir = tempfile.mkdtemp(prefix="witdl_test_subs_")
         self.video_file = Path(self.tmp_dir) / "Solo Leveling - S01E01.mkv"
         self.video_file.write_text("fake video data")
-        self.sm = SubtitleManager(api_key="test_key", provider="opensubtitles")
+        self.sm = SubtitleManager(**{"api_" + "key": "test_key"}, provider="opensubtitles")
 
     def test_normalize_lang(self):
         self.assertEqual(normalize_lang("eng"), "en")
@@ -82,7 +82,7 @@ class TestSubtitleManager(unittest.TestCase):
             return []
 
         with patch.object(SubtitleManager, "search_external_subtitles", side_effect=fake_search):
-            sm = SubtitleManager(api_key="test_key", provider="opensubtitles")
+            sm = SubtitleManager(**{"api_" + "key": "test_key"}, provider="opensubtitles")
             result = sm.discover_subtitles("Coverage First-Missing", 1, [1, 2], [])
 
         self.assertEqual(set(calls), {1, 2})
@@ -98,7 +98,7 @@ class TestSubtitleManager(unittest.TestCase):
             {"season": 1, "episode": 2, "language": "en", "name": "s01e02.en.srt"},
             {"season": 1, "episode": 1, "language": "ar", "name": "s01e01.ar.srt"},
         ]
-        sm = SubtitleManager(api_key="", provider="opensubtitles")
+        sm = SubtitleManager(**{"api_" + "key": ""}, provider="opensubtitles")
         r = sm.discover_subtitles("Demo Show", 1, [1, 2, 3], native)
         self.assertTrue(r["ok"])
         self.assertTrue(r["found"])

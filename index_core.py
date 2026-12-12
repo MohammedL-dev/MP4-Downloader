@@ -876,6 +876,36 @@ def build_versions(variants):
     return sorted(by.values(), key=lambda x: (-len(x.episodes), -(x.sample().attrs.resolution or 0), x.label()))
 
 
+def build_combined_version(variants, prof=None):
+    """Build a synthetic all-found-episodes version from the best files across releases.
+
+    Returns None if a single release already contains every indexed episode or if
+    there is no complete union. Missing episode numbers absent from all variants
+    are intentionally not generated.
+    """
+    variants = [v for v in (variants or []) if v.episode is not None]
+    if not variants:
+        return None
+    releases = build_versions(variants)
+    keys = {key for release in releases for key in release.episodes}
+    if not keys or any(len(release.episodes) == len(keys) for release in releases):
+        return None
+    profile = prof or Profile()
+    by_episode = group_episodes(variants)
+    combined = {}
+    seasons = sorted({key[0] for key in by_episode}, key=lambda value: value or 0)
+    for season in seasons:
+        season_map = {key: choices for key, choices in by_episode.items() if key[0] == season}
+        for choice in select_season(season_map, profile):
+            if choice.chosen is not None:
+                combined[(choice.season, choice.episode)] = choice.chosen
+    if set(combined) != keys:
+        return None
+    version = Version(key=("__combined__",), episodes=combined)
+    version._is_combined = True
+    return version
+
+
 def parse_episode_spec(text):
     """'1-5' / '1,3,5-8' / '1 2 3' -> set of ints; '' -> None (= all). Raises ValueError with a friendly text."""
     if not text or not text.strip():

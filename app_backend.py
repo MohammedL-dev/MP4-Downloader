@@ -29,6 +29,7 @@ import wit_search
 from witanime_gui import (APP_DIR, BROWSER_CHOICES, HOSTS, IS_WIN, NO_WINDOW, URL_RE, LineFeeder,
                           console_python, kill_tree)
 import db
+import history_sync
 import security
 from profiles import UserPreferences, select_best_version
 from queue_manager import QueueManager
@@ -41,11 +42,11 @@ from mediaserver_client import MediaServerClient
 logger = logging.getLogger("app_backend")
 
 
-APP_VERSION = "2.0"
+APP_VERSION = "2.1.2"
 SETTINGS_PATH = Path(os.environ.get("WITDL_SETTINGS") or (APP_DIR / "settings.json"))
 SCRIPT_WIT = Path(os.environ.get("WITDL_ENGINE_WIT") or (APP_DIR / "witanime_dl.py"))
 SCRIPT_IDX = Path(os.environ.get("WITDL_ENGINE_IDX") or (APP_DIR / "index_dl.py"))
-PLAN_FILE = APP_DIR / "plan_111477.json"
+PLAN_FILE = Path(os.environ.get("WITDL_PLAN_FILE") or (APP_DIR / "plan_111477.json"))
 SESSION_FILE = Path(os.environ.get("WITDL_SESSION") or (APP_DIR / "session.json"))
 SESSION_VERSION = 1
 
@@ -66,6 +67,7 @@ DEFAULTS = {
     "source": "wit", "theme": "light",
     "wizard_completed": False,
     "batch_size": 7,
+    "minimum_free_disk_space_mb": 300,
     # WitAnime
     "wit_query": "", "url": "", "wit_mode": "onward", "start": "", "end": "", "quality": "FHD", "allow_lower": False,
     "server_checks": {k: (k not in ("mp4upload", "hexload")) for k in DEFAULT_PRIORITY},
@@ -77,6 +79,7 @@ DEFAULTS = {
     "dir_idx": str(Path.home() / "Downloads" / "Series"),
     "idx_links_only": False, "idx_detailed": False,
     "auto_audio_check": False,
+    "update_dismissed_version": "",
     # Smart Profiles & Preferences
     "profile": "balanced",
     "pref_min_res": 720,
@@ -130,6 +133,8 @@ class Settings:
     def __init__(self, path=SETTINGS_PATH):
         self.path, self.lock = Path(path), threading.Lock()
         self.data = self._load()
+        if getattr(self, "_needs_minimum_free_space_migration", False):
+            self.update({"minimum_free_disk_space_mb": self.data["minimum_free_disk_space_mb"]})
 
     def _load(self):
         try:
@@ -138,6 +143,7 @@ class Settings:
                 saved = {}
         except Exception:
             saved = {}
+        self._needs_minimum_free_space_migration = "minimum_free_disk_space_mb" not in saved
         d = json.loads(json.dumps(DEFAULTS))
         d.update({k: v for k, v in saved.items() if k in DEFAULTS or k in ("idx_layout",)})
         d["server_checks"] = {**DEFAULTS["server_checks"], **(saved.get("server_checks") or {})}
@@ -147,6 +153,10 @@ class Settings:
         d["server_priority"] = pr + [s for s in DEFAULT_PRIORITY if s not in pr]
         if "wit_mode" not in saved:
             d["wit_mode"] = "range" if (str(saved.get("start", "")).strip() or str(saved.get("end", "")).strip()) else "onward"
+        try:
+            d["minimum_free_disk_space_mb"] = max(0, min(1048576, int(d["minimum_free_disk_space_mb"])))
+        except Exception:
+            d["minimum_free_disk_space_mb"] = 300
         try:
             d["parallel"] = max(1, min(8, int(d["parallel"])))
         except Exception:
@@ -164,6 +174,9 @@ class Settings:
         with self.lock:
             for k, v in (patch or {}).items():
                 if k in DEFAULTS:
+                    if k == "minimum_free_disk_space_mb":
+                        try: v = max(0, min(1048576, int(v)))
+                        except (TypeError, ValueError): v = 300
                     self.data[k] = v
             tmp = self.path.with_suffix(".tmp")
             try:
@@ -452,6 +465,10 @@ def find_episode_file(dest_dir, ep_id, title=""):
             return None
         ep_str = str(ep_id).strip()
         ep_num = int(ep_str) if ep_str.isdigit() else None
+        if ep_num is not None:                   # WitAnime files are always "E05 - name": match that exactly first
+            exact = history_sync.find_episode_file("wit", base, 1, ep_num)
+            if exact:
+                return exact
         exts = {".mkv", ".mp4", ".avi", ".webm", ".ts"}
         # Check files in dest and one level down
         cands = [p for p in base.glob("*") if p.is_file()]
@@ -478,38 +495,13 @@ def find_episode_file(dest_dir, ep_id, title=""):
 def _episode_keys_from_filename(stem, source, folder_season=None):
     """Map an on-disk filename to every covered episode key.
 
-    Prefer the same parser used by 111477's indexer, with the containing Season
-    folder as context for original names such as "Episode 04.mkv". The fallback
-    regexes preserve compatibility with older WitAnime naming conventions.
+    The parsing lives in history_sync so the "on disk" marks and the history scan can never disagree.
     """
-    keys = set()
-    name = str(stem or "")
-    parsed = ic.parse_name(name, folder_season=folder_season)
-    if parsed.episode is not None:
-        season = parsed.season if parsed.season is not None else folder_season
-        season = int(season) if season is not None else 1
-        end = parsed.episode_end if parsed.episode_end is not None else parsed.episode
-        for ep_num in range(int(parsed.episode), int(end) + 1):
-            ep = str(ep_num)
-            if source == "wit":
-                keys.add(ep)
-            else:
-                keys.add(f"{season}:{ep}")
-                keys.add(ep)
-        return keys
-
-    m = re.search(r"(?:^|[^\w])(?:e|ep|episode)[ ._-]*(\d{1,4})(?!\d)", name, re.I)
-    if not m:
-        m = re.search(r"[-_ ](\d{1,4})$", name)
-    if m:
-        ep_num = int(m.group(1))
-        if source == "wit":
-            keys.add(str(ep_num))
-        else:
-            season = int(folder_season) if folder_season is not None else 1
-            keys.add(f"{season}:{ep_num}")
-            keys.add(str(ep_num))
-    return keys
+    span = history_sync.parse_episode_span(stem, source, folder_season)
+    if span is None:
+        return set()
+    season, first, last = span
+    return history_sync.disk_keys(source, [{"season": season, "episode": first, "episode_end": last}])
 
 
 class JobTracker:
@@ -537,6 +529,8 @@ class JobTracker:
         self.samples = []              # (time, MB) of the file being downloaded now
         self.mb = self.percent = self.speed = None
         self.links_note = ""
+        self.show_id = ""
+        self.on_episode_complete = None
 
     # -- building blocks --------------------------------------------------------------------------
     def add_episode(self, ep_id, label, size=None, title=""):
@@ -589,6 +583,11 @@ class JobTracker:
         else:
             e["error_info"] = None
         e["stage"] = ""
+        if e["status"] == "completed" and not self.links_only and callable(self.on_episode_complete):
+            try:
+                self.on_episode_complete(ep_id, dict(e))
+            except Exception as ex:
+                logger.warning("Could not record completed episode %s: %s", ep_id, ex)
         if self.current == ep_id:
             self.robot = False
             self.samples, self.mb, self.percent, self.speed = [], None, None, None
@@ -876,10 +875,12 @@ class Api:
         self.idx = {"data": None, "scope": None, "versions": [], "order": [], "absolute": False, "num_season": None,
                     "audio": {}, "tried": set(), "failed": set(), "checking": False}
         self._tmp = Path(tempfile.mkdtemp(prefix="witanime_"))
-        self.queue_mgr = QueueManager(post_complete_hook=self._on_download_complete)
+        self.queue_mgr = QueueManager(post_complete_hook=self._on_download_complete,
+                                       episode_complete_hook=self._record_queue_episode_history)
         self.watchlist_mgr = WatchlistManager(queue_mgr=self.queue_mgr)
         self.watchlist_mgr.start_auto_checker()
         self.library_mgr = LibraryManager()
+        self._start_history_watcher()
 
     # ------------------------------------------------------------------------------------------ app
     def _guard(fn):
@@ -1153,6 +1154,7 @@ class Api:
         tr = JobTracker("wit", shown, o.get("quality", "FHD"), out_dir, links_only=bool(o.get("links_only")),
                         subtitle=f"WitAnime - {rng}")
         tr.slug = slug
+        tr.show_id = slug
         tr.episodes_list = episodes or []
         tr.poster_url = str(o.get("poster_url") or "")
         tr.media_type = "anime"
@@ -1210,28 +1212,146 @@ class Api:
     def _download_running(self):
         return bool(self.job and self.job.status == "running" and self.job_proc)
 
-    def _launch_job(self, tracker, cmd):
+    def _launch_job(self, tracker, cmd, env_extra=None):
         self._stop_helper(only_kind="langs")
         if self.helper["running"]:
             return {"ok": False, "error": "Please wait a moment - the app is still reading the list of episodes.", "code": "busy"}
 
+        tracker.on_episode_complete = lambda ep_id, ep: self._record_tracker_episode_history(tracker, ep_id, ep)
+
         def on_exit(code, killed):
             tracker.finish(code, stopped=killed)
             self.job_proc = None
+            # Each finished episode was already written one by one. This also picks up files the engine skipped
+            # because they were already on disk, so nothing that is really there stays unrecorded.
+            self._sync_tracker_history(tracker)
+            # Subtitles remain a post-job task.
             if code == 0 and not killed:
                 try:
-                    self._record_tracker_history(tracker)
                     self._download_subtitles_for_tracker(tracker)
                 except Exception as ex:
                     logger.warning(f"Post-job completion hook error: {ex}")
 
         try:
             self.job = tracker
-            self.job_proc = EngineProc(cmd, tracker.feed_line, tracker.feed_progress, on_exit)
+            self.job_proc = EngineProc(cmd, tracker.feed_line, tracker.feed_progress, on_exit, env_extra=env_extra)
         except Exception as e:
             self.job = None
             return {"ok": False, "error": f"Cannot start the download engine: {e}"}
         return {"ok": True}
+
+    def _record_tracker_episode_history(self, tracker, ep_id, ep_state):
+        """Persist one episode immediately after the engine reports a successful completion."""
+        if not tracker or tracker.links_only or (ep_state or {}).get("status") != "completed":
+            return False
+        poster_url = str(getattr(tracker, "poster_url", "") or "")
+        media_type = str(getattr(tracker, "media_type", "") or "")
+        hint = str((ep_state or {}).get("file") or "")
+        if tracker.source == "wit":
+            match = re.search(r"\d+", str(ep_id))
+            if not match: return False
+            episode = int(match.group(0))
+            show_id = str(getattr(tracker, "show_id", "") or getattr(tracker, "slug", "") or tracker.title)
+            file_path = str((ep_state or {}).get("file_path") or
+                            history_sync.find_episode_file("wit", tracker.dest, 1, episode, hint) or tracker.dest)
+            write = lambda: db.record_download("wit", show_id, tracker.title, 1, episode, str(episode), file_path,
+                                               poster_url=poster_url, media_type=media_type or "anime")
+        elif tracker.source == "idx":
+            match = re.search(r"S(\d+)E(\d+)", str(ep_id), re.I)
+            if not match: return False
+            season, episode = int(match.group(1)), int(match.group(2))
+            item = next((it for it in getattr(tracker, "items_list", []) if ep_tag(it) == str(ep_id)), {})
+            show_id = str(getattr(tracker, "show_id", "") or tracker.title)
+            file_path = str((ep_state or {}).get("file_path") or
+                            history_sync.find_episode_file("idx", tracker.dest, season, episode, hint) or tracker.dest)
+            write = lambda: db.record_download("idx", show_id, tracker.title, season, episode,
+                                               f"{season}:{episode}", file_path, item.get("episode_end"),
+                                               poster_url=poster_url, media_type=media_type or "tv")
+        else:
+            return False
+        ok = write()
+        for _ in range(2):                       # a locked database is usually free a moment later
+            if ok:
+                break
+            time.sleep(0.5)
+            ok = write()
+        if not ok:
+            logger.error("History write failed for %s episode %s", tracker.title, ep_id)
+        return ok
+
+    # ------------------------------------------------------------------ history <-> files on disk
+    HISTORY_RECHECK_SECONDS = 600
+
+    def _scan_and_sync_history(self, source, show_id, title, hint=None, aliases=None, stored_paths=(),
+                               poster_url="", media_type="", record=True):
+        """Look in the folders where this show's episodes live and record every finished file the history lacks.
+
+        Returns (files_found, episodes_added). Never raises: a problem here must not break a download or a page.
+        """
+        found, added = [], 0
+        try:
+            st = self.settings.snapshot()
+            base = st.get("dir_idx" if source == "idx" else "dir", "")
+            names = [title, db.canonical_show_id(source, show_id), show_id, *(aliases or [])]
+            merged = {}
+            for folder in history_sync.candidate_folders(base, names, hint, stored_paths):
+                for item in history_sync.scan_show_folder(source, folder):
+                    sig = (item["season"], item["episode"], item["episode_end"])
+                    if sig not in merged or item["mtime"] > merged[sig]["mtime"]:
+                        merged[sig] = item
+            found = sorted(merged.values(), key=lambda i: (i["season"], i["episode"]))
+            if record and found:
+                added = db.sync_disk_episodes(source, show_id, title, found, aliases=aliases,
+                                              poster_url=poster_url, media_type=media_type)
+        except Exception as ex:
+            logger.warning("Could not check the files of %s: %s", title or show_id, ex)
+        return found, added
+
+    def _sync_tracker_history(self, tracker):
+        if not tracker or tracker.links_only or tracker.source not in ("wit", "idx") or not tracker.dest:
+            return
+        if getattr(tracker, "media_type", "") == "movie":
+            return
+        self._scan_and_sync_history(
+            tracker.source, str(getattr(tracker, "show_id", "") or tracker.title), tracker.title, hint=tracker.dest,
+            poster_url=str(getattr(tracker, "poster_url", "") or ""), media_type=str(getattr(tracker, "media_type", "") or ""))
+
+    @_guard
+    def reconcile_history(self):
+        """Re-check every remembered show: finished files found where they belong are added to the history.
+
+        History rows are never removed here, so an episode whose file was deleted stays "downloaded".
+        """
+        added = 0
+        for show in db.list_history_shows():
+            if show["media_type"] == "movie":
+                continue
+            _, n = self._scan_and_sync_history(show["source"], show["show_id"], show["show_title"],
+                                               aliases=[show["show_title"]], stored_paths=show["paths"])
+            added += n
+        return {"ok": True, "added": added}
+
+    def _start_history_watcher(self):
+        """Check the history against the disk shortly after start-up and then every few minutes."""
+        self._history_stop = threading.Event()
+        if os.environ.get("WITDL_NO_HISTORY_WATCH") == "1":
+            return
+
+        def loop():
+            if self._history_stop.wait(15):          # let the window open first
+                return
+            while True:
+                try:
+                    self.reconcile_history()
+                except Exception as ex:
+                    logger.debug("History re-check failed: %s", ex)
+                if self._history_stop.wait(self.HISTORY_RECHECK_SECONDS):
+                    return
+
+        threading.Thread(target=loop, name="history-recheck", daemon=True).start()
+
+    def _record_queue_episode_history(self, item, tracker, ep_id, ep_state):
+        return self._record_tracker_episode_history(tracker, ep_id, ep_state)
 
     @_guard
     def stop(self):
@@ -1436,40 +1556,7 @@ class Api:
             getattr(tracker, "native_subtitles", []), getattr(tracker, "subtitle_plan", None)
         )
 
-    def _record_queue_item_history(self, item):
-        if not item:
-            return
-        source = item.get("source", "wit")
-        title = item.get("title", "")
-        dest = item.get("dest_dir", "")
-        payload = {}
-        try:
-            payload = json.loads(item.get("payload_json", "{}"))
-        except Exception:
-            pass
-        poster_url = str(item.get("poster_url") or payload.get("poster_url") or "")
-        media_type = str(item.get("media_type") or ("anime" if source == "wit" else "tv"))
-        if source == "wit":
-            slug = payload.get("slug") or title
-            eps = payload.get("episodes", [])
-            for ep in eps:
-                db.record_download("wit", slug, title, 1, int(ep), str(ep), str(dest),
-                                   poster_url=poster_url, media_type="anime")
-        elif source == "idx":
-            plan = payload.get("plan") if isinstance(payload.get("plan"), dict) else payload
-            items = plan.get("items", [])
-            for it in items:
-                s = it.get("season") if it.get("season") is not None else 1
-                ep = it.get("episode") if it.get("episode") is not None else 1
-                key = f"{s}:{ep}"
-                db.record_download("idx", title, title, s, ep, key, str(dest), it.get("episode_end"),
-                                   poster_url=poster_url, media_type=media_type)
-
     def _on_download_complete(self, item):
-        try:
-            self._record_queue_item_history(item)
-        except Exception:
-            pass
         st = self.settings.snapshot()
         # 1. Add explicitly selected 111477 subtitles after queued downloads complete.
         # Older queue items may not have per-job language selections, so retain the
@@ -1503,6 +1590,9 @@ class Api:
 
     def shutdown(self):
         self._save_session()
+        stop = getattr(self, "_history_stop", None)
+        if stop is not None:
+            stop.set()
         if hasattr(self, "queue_mgr") and self.queue_mgr:
             self.queue_mgr.stop_scheduler()
         if hasattr(self, "watchlist_mgr") and self.watchlist_mgr:
@@ -1789,8 +1879,25 @@ class Api:
         if not data:
             return {"ok": False, "error": "Find a show first."}
         sc = "all" if scope in ("all", None) else int(scope)
-        versions = ic.build_versions(self._scope_variants(sc))
+        scope_variants = self._scope_variants(sc)
+        versions = ic.build_versions(scope_variants)
         order = sorted({k for v in versions for k in v.episodes}, key=lambda k: (k[0] or 0, k[1] or 0))
+        # Offer a mixed-release version only if no single release covers every indexed episode.
+        # It is built from existing files only; episode numbers absent from every release are not invented.
+        if order and versions:
+            st = self.settings.snapshot()
+            profile = ic.Profile(
+                name=str(st.get("profile", "balanced")),
+                min_res=int(st.get("pref_min_res", 720)),
+                target_res=int(st.get("pref_target_res", 1080)),
+                container=str(st.get("pref_container", "") or "").lower(),
+                groups=list(st.get("pref_groups") or []),
+                strict=False,
+                consistent=bool(st.get("pref_consistent", True)),
+            )
+            combined = ic.build_combined_version(scope_variants, profile)
+            if combined is not None:
+                versions.insert(0, combined)
         seasons = sorted({k[0] for k in order}, key=lambda x: x or 0)
         absolute = len(seasons) > 1
         num_season = seasons[0] if len(seasons) == 1 else (None if sc == "all" else sc)
@@ -1801,11 +1908,17 @@ class Api:
             a = v.sample().attrs
             nums = v.ep_numbers(None if absolute else (num_season if num_season is not None else None))
             nse = len({k[0] for k in v.episodes})
+            combined = bool(getattr(v, "_is_combined", False))
             out.append({
-                "id": self._vkey(v), "resolution": a.resolution or 0, "source": a.source, "codec": a.codec,
-                "container": (a.container or "").upper(), "group": a.group, "audio_tag": a.audio, "hdr": a.hdr,
+                "id": self._vkey(v), "resolution": 0 if combined else (a.resolution or 0),
+                "source": "Combined across releases" if combined else a.source,
+                "codec": "Best available per episode" if combined else a.codec,
+                "container": "" if combined else (a.container or "").upper(),
+                "group": "Mixed release groups" if combined else a.group,
+                "audio_tag": "Mixed" if combined else a.audio, "hdr": "" if combined else a.hdr,
+                "combined": combined,
                 "episodes": len(v.episodes), "complete": len(v.episodes) == len(order),
-                "coverage": (compress(nums) if not absolute else f"{len(v.episodes)} episodes in {nse} seasons"),
+                "coverage": ("All found episodes" if combined else (compress(nums) if not absolute else f"{len(v.episodes)} episodes in {nse} seasons")),
                 "avg_size": v.avg_size(), "avg_text": fmt_size(v.avg_size()),
                 "total_size": v.total_size(), "total_text": fmt_size(v.total_size()),
             })
@@ -1905,7 +2018,8 @@ class Api:
         a = self.idx
         if self.helper["running"] or self._download_running() or not a["versions"]:
             return
-        todo = [v for v in a["versions"] if self._vkey(v) not in a["tried"] and v.episodes]
+        todo = [v for v in a["versions"] if not getattr(v, "_is_combined", False)
+                and self._vkey(v) not in a["tried"] and v.episodes]
         if not todo:
             return
         items = [{"key": self._vkey(v), "url": v.sample().url, "size": v.sample().size} for v in todo]
@@ -1973,24 +2087,28 @@ class Api:
             items.append({"season": x.season, "episode": x.episode, "episode_end": x.episode_end, "name": x.name,
                           "url": x.url, "size": x.size, "title": x.title, "attrs": ic.asdict(x.attrs)})
         links_only = bool(o.get("links_only"))
+        min_free_mb = max(0, int(self.settings.get("minimum_free_disk_space_mb", 300) or 0))
+        min_free_bytes = min_free_mb * 1024 * 1024
         if not links_only and not o.get("accept_low_space"):
             try:
                 base.mkdir(parents=True, exist_ok=True)
                 free = shutil.disk_usage(base).free
                 need = sum(i.get("size", 0) for i in items)
-                if need and free < need:
+                if need and free < need + min_free_bytes:
                     fit = acc = 0
                     for i in items:
                         acc += i.get("size", 0)
-                        if acc > free - 300 * 1024 ** 2:
+                        if acc > max(0, free - min_free_bytes):
                             break
                         fit += 1
+                    limit_text = f"{min_free_mb} MB" if min_free_mb else "no reserve"
                     return {"ok": False, "code": "low_space", "need": fmt_size(need), "free": fmt_size(free),
-                            "fit": fit, "total": len(items),
-                            "error": f"You selected about {fmt_size(need)} but this disk only has {fmt_size(free)} free."}
+                            "minimum_free_mb": min_free_mb, "fit": fit, "total": len(items),
+                            "error": f"This batch needs about {fmt_size(need)} and the drive has {fmt_size(free)} free. Your Minimum free disk space setting is {limit_text}. Change it in Settings (set 0 MB to disable the reserve), choose another drive, or reduce the selection."}
             except OSError:
                 pass
-        plan = {"show": data["show"], "out": str(base), "items": items,
+        plan = {"show": data["show"], "show_id": data.get("url") or data["show"],
+                "minimum_free_bytes": min_free_bytes, "out": str(base), "items": items,
                 "template": NAMING.get(o.get("naming"), o.get("naming") or NAMING["clean"]),
                 "layout": o.get("layout", "flat")}
         try:
@@ -2016,16 +2134,18 @@ class Api:
                         "title": it.get("title", "")})
         dest = base.joinpath(ic.safe_filename(plan["show"]))
         a = ver.sample().attrs
-        qlabel = " ".join(x for x in (f"{a.resolution}p" if a.resolution else "", a.source, a.codec) if x)
+        qlabel = ("Combined releases - best available per episode" if getattr(ver, "_is_combined", False)
+                  else " ".join(x for x in (f"{a.resolution}p" if a.resolution else "", a.source, a.codec) if x))
         tr = JobTracker("idx", plan["show"], qlabel, dest, eps, links_only,
                         subtitle="111477 - " + ("1 file" if len(items) == 1 else f"{len(items)} files"))
         tr.items_list = items
+        tr.show_id = str(data.get("url") or data.get("show") or tr.title)
         tr.poster_url = str(o.get("poster_url") or "")
         tr.media_type = "movie" if data.get("movie_mode") else "tv"
         tr.sub_langs = o.get("sub_langs", [])
         tr.native_subtitles = list(data.get("subtitles") or [])
         tr.subtitle_plan = plan
-        return self._launch_job(tr, cmd)
+        return self._launch_job(tr, cmd, env_extra={"WITDL_MIN_FREE_BYTES": str(min_free_bytes)})
 
 
     # -------------------------------------------------------------------------
@@ -2071,6 +2191,8 @@ class Api:
         audio_map = self._audio_view()
         v_list = []
         for v in self.idx["versions"]:
+            if getattr(v, "_is_combined", False):
+                continue  # A mixed set is an optional download plan, not a single source release to rank.
             a = v.sample().attrs
             v_list.append({
                 "id": self._vkey(v),
@@ -2096,6 +2218,43 @@ class Api:
             "alternatives": eval_res.alternatives,
             "details": eval_res.details
         }
+
+    # -------------------------------------------------------------------------
+    # AUTOMATIC UPDATES
+    # -------------------------------------------------------------------------
+    @_guard
+    def update_check(self):
+        """Check stable releases only in an installed build; never in the source tree."""
+        if os.environ.get("WITDL_MANAGED_INSTALL") != "1":
+            return {"ok": False, "configured": False, "available": False,
+                    "error": "Release checks are disabled in development/source mode."}
+        import updater
+        return updater.check_for_update(APP_VERSION, self.settings.get("update_dismissed_version", ""))
+
+    @_guard
+    def update_dismiss(self, version):
+        """Do not show the same release prompt again after the user dismisses it."""
+        version = str(version or "").strip()[:40]
+        saved = self.settings.update({"update_dismissed_version": version})
+        return {"ok": not bool(self.settings.save_error), "error": self.settings.save_error,
+                "dismissed_version": saved.get("update_dismissed_version", "")}
+
+    @_guard
+    def update_install(self, update_info):
+        """Download, verify and schedule a data-preserving Windows update."""
+        import updater
+        result = updater.download_and_launch_update(update_info or {}, APP_VERSION)
+        if result.get("ok") and result.get("scheduled"):
+            def close_for_update():
+                time.sleep(0.8)
+                window = self._get_window()
+                if window:
+                    try:
+                        window.destroy()
+                    except Exception:
+                        pass
+            threading.Thread(target=close_for_update, daemon=True, name="witanime-update-close").start()
+        return result
 
     # -------------------------------------------------------------------------
     # PERSISTENT QUEUE
@@ -2151,7 +2310,9 @@ class Api:
             seen.add(x.url)
             items.append({"season": x.season, "episode": x.episode, "episode_end": x.episode_end, "name": x.name,
                           "url": x.url, "size": x.size, "title": x.title, "attrs": ic.asdict(x.attrs)})
-        plan = {"show": data["show"], "out": str(base), "items": items,
+        plan = {"show": data["show"], "show_id": data.get("url") or data["show"],
+                "minimum_free_bytes": max(0, int(self.settings.get("minimum_free_disk_space_mb", 300) or 0)) * 1024 * 1024,
+                "out": str(base), "items": items,
                 "template": NAMING.get(o.get("naming"), o.get("naming") or NAMING["clean"]),
                 "layout": o.get("layout", "flat")}
         a = ver.sample().attrs
@@ -2252,14 +2413,54 @@ class Api:
         return {"ok": True, "episodes": self.library_mgr.get_item_episodes(int(item_id))}
 
     @_guard
-    def library_scan(self, folders=None, category="anime"):
+    def library_scan(self, folders=None, category="auto"):
         st = self.settings.snapshot()
-        f_list = folders or st.get("lib_folders", [st.get("dir"), st.get("dir_idx")])
-        return self.library_mgr.scan_directories(f_list, category)
+        if folders:
+            folder_specs = folders
+        else:
+            # Always include the current download destinations. The old lib_folders
+            # default could remain pointed at the original Downloads paths after a
+            # user changed dir/dir_idx in Settings, leaving the Library scanning the
+            # wrong (usually empty) folders.
+            folder_specs = []
+            seen = set()
+
+            def add_folder(path, folder_category="auto"):
+                path = str(path or "").strip()
+                if not path:
+                    return
+                key = os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+                if key in seen:
+                    return
+                seen.add(key)
+                folder_specs.append({"path": path, "category": folder_category})
+
+            add_folder(st.get("dir"), "anime")
+            add_folder(st.get("dir_idx"), "tv")
+
+            # Preserve explicitly customized extra library locations, but ignore
+            # the factory defaults because current dir/dir_idx are authoritative.
+            default_folders = [
+                str(Path.home() / "Downloads" / "WitAnime"),
+                str(Path.home() / "Downloads" / "Series"),
+            ]
+            configured = st.get("lib_folders")
+            if isinstance(configured, (list, tuple)):
+                for path in configured:
+                    if str(path or "").strip() and not any(
+                        os.path.normcase(os.path.abspath(os.path.expanduser(str(path)))) ==
+                        os.path.normcase(os.path.abspath(os.path.expanduser(default)))
+                        for default in default_folders
+                    ):
+                        add_folder(path, "auto")
+        return self.library_mgr.scan_directories(folder_specs, category)
 
     @_guard
     def library_status(self):
-        return {"ok": True, "scanning": self.library_mgr.scanning, "progress": self.library_mgr.scan_progress}
+        return {"ok": True, "scanning": self.library_mgr.scanning,
+                "progress": dict(self.library_mgr.scan_progress),
+                "error": self.library_mgr.scan_error,
+                "result": dict(self.library_mgr.last_scan_result)}
 
     # -------------------------------------------------------------------------
     # SUBTITLES
@@ -2366,39 +2567,46 @@ class Api:
         return sm.discover_subtitles(show_title, season=sc, episodes=eps_list, native_subtitles=native_subs)
 
     @_guard
-    def get_show_history(self, source, show_id, dest_dir=None):
+    def disk_space_info(self, folder):
+        v = validate_folder(folder)
+        if not v["ok"]: return {"ok": False, "error": v["message"]}
+        p = Path(folder).expanduser()
+        base = _nearest_existing(p) or p
+        try:
+            usage = shutil.disk_usage(base)
+            free = int(usage.free)
+            return {"ok": True, "free_bytes": free, "free_label": fmt_size(free), "path": str(base)}
+        except OSError as ex:
+            return {"ok": False, "error": f"Could not read free space for this drive: {ex}"}
+
+    @_guard
+    def get_show_history(self, source, show_id, dest_dir=None, legacy_show_id=None):
         """
         Check download history and on-disk files for a show.
         Distinguishes between:
           1. on_disk: currently present on disk
           2. downloaded: in history database (previously downloaded, e.g. watched and deleted)
           3. unseen: never downloaded
+
+        Every call also looks at the show's folders and records finished files the history did not know about,
+        so the history keeps up with what is really on disk.
         """
         st = self.settings.snapshot()
-        hist = db.get_download_history(source, show_id)
+        aliases = [legacy_show_id] if legacy_show_id else []
+        try:
+            db.merge_history_aliases(source, show_id, aliases)   # one show, one identity
+        except Exception as ex:
+            logger.debug("Could not merge history aliases: %s", ex)
+        before = db.get_download_history(source, show_id, aliases=aliases)
+        is_movie = bool(source == "idx" and ((getattr(self, "idx", None) or {}).get("data") or {}).get("movie_mode")) or \
+            any(h.get("media_type") == "movie" for h in before)
+        title = legacy_show_id or next((h.get("show_title") for h in before if h.get("show_title")), "") or show_id
+        found, _ = self._scan_and_sync_history(
+            source, show_id, title, hint=dest_dir, aliases=aliases,
+            stored_paths=[h.get("file_path") for h in before], record=not is_movie)
+        hist = db.get_download_history(source, show_id, aliases=aliases)
         downloaded_map = {h["episode_key"]: h for h in hist}
-
-        on_disk_keys = set()
-        # Look in dest_dir or default directory
-        target_dir = None
-        if dest_dir:
-            target_dir = Path(dest_dir)
-        else:
-            base_dir = Path(st.get("dir_idx" if source == "idx" else "dir", ""))
-            candidate = base_dir / show_id
-            if candidate.exists():
-                target_dir = candidate
-            else:
-                target_dir = base_dir
-
-        if target_dir and target_dir.exists():
-            try:
-                for f in target_dir.rglob("*.*"):
-                    if f.suffix.lower() in (".mkv", ".mp4", ".avi", ".webm"):
-                        folder_season = self._season_for_video(f, target_dir)
-                        on_disk_keys.update(_episode_keys_from_filename(f.stem, source, folder_season))
-            except Exception as ex:
-                logger.debug("Error checking disk files: %s", ex)
+        on_disk_keys = history_sync.disk_keys(source, found)
 
         downloaded_keys = set(downloaded_map.keys())
         if source == "idx":
@@ -2418,14 +2626,21 @@ class Api:
             "show_id": show_id,
             "downloaded_keys": keys,
             "history_keys": keys,
-            "on_disk_keys": list(on_disk_keys),
+            "on_disk_keys": sorted(on_disk_keys),
             "history": hist,
             "batch_size": int(st.get("batch_size", 7))
         }
 
     @_guard
-    def clear_show_history(self, source, show_id):
+    def unmark_downloaded_episodes(self, source, show_id, episode_keys, legacy_show_id=None):
+        aliases = [legacy_show_id] if legacy_show_id else []
+        return {"ok": db.unmark_download_history_episodes(source, show_id, episode_keys, aliases=aliases)}
+
+    @_guard
+    def clear_show_history(self, source, show_id, legacy_show_id=None):
         ok = db.clear_download_history(source, show_id)
+        if legacy_show_id and legacy_show_id != show_id:
+            ok = db.clear_download_history(source, legacy_show_id) and ok
         return {"ok": ok}
 
     # -------------------------------------------------------------------------

@@ -5,3 +5,5 @@ reportlab>=4.0     # TEST_REPORT.pdf
 flask>=3.0         # GUI tests (the app's dev_server.py)
 # Optional but strongly recommended (real video validation): FFmpeg + FFprobe on PATH  (winget install Gyan.FFmpeg)
 # Browser for automation:  python -m playwright install chromium
+
+pytest>=8.2      # Test runner; pytest.ini limits discovery to tests/

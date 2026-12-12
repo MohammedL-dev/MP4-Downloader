@@ -25,9 +25,12 @@ logger = logging.getLogger("queue_manager")
 
 
 class QueueManager:
-    def __init__(self, db_path=None, post_complete_hook: Optional[Callable[[Dict[str, Any]], None]] = None, autostart: bool = True):
+    def __init__(self, db_path=None, post_complete_hook: Optional[Callable[[Dict[str, Any]], None]] = None,
+                 episode_complete_hook: Optional[Callable[[Dict[str, Any], Any, str, Dict[str, Any]], None]] = None,
+                 autostart: bool = True):
         self.db_path = db_path
         self.post_complete_hook = post_complete_hook
+        self.episode_complete_hook = episode_complete_hook
         self.lock = threading.RLock()
         self.active_item_id: Optional[int] = None
         self.active_tracker = None
@@ -449,6 +452,13 @@ class QueueManager:
             )
             cmd[2] = str(SCRIPT_WIT)
             tracker = JobTracker("wit", item["title"], quality, dest_dir, links_only=links_only, subtitle=item.get("subtitle", ""))
+            import re
+            match = re.search(r"/watch/([^/]+)/", str(url or ""), re.I)
+            tracker.show_id = match.group(1) if match else str(payload.get("slug") or item["title"])
+            tracker.slug = tracker.show_id
+            tracker.episodes_list = payload.get("episodes") or []
+            tracker.poster_url = str(item.get("poster_url") or payload.get("poster_url") or "")
+            tracker.media_type = "anime"
 
         elif source == "idx":
             plan = payload.get("plan")
@@ -481,10 +491,17 @@ class QueueManager:
 
             tracker = JobTracker("idx", item["title"], item.get("quality_label", ""), dest_dir, eps, links_only,
                                  subtitle=item.get("subtitle", ""))
+            tracker.items_list = items
+            tracker.show_id = str((plan or {}).get("show_id") or (plan or {}).get("url") or item["title"])
+            tracker.poster_url = str(item.get("poster_url") or payload.get("poster_url") or "")
+            tracker.media_type = item.get("media_type") or "tv"
 
         if not cmd or not tracker:
             self._update_status(item_id, "failed", "Unsupported job configuration")
             return
+
+        if self.episode_complete_hook:
+            tracker.on_episode_complete = lambda ep_id, ep: self.episode_complete_hook(item, tracker, ep_id, ep)
 
         with self.lock:
             self.active_item_id = item_id

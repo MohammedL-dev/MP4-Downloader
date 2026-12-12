@@ -109,7 +109,8 @@ class TestNativeSubtitleHandover(unittest.TestCase):
         }
         with patch("app_backend.db.record_download") as record:
             self.api._record_queue_item_history(item)
-        record.assert_called_once_with("idx", "Demo Show", "Demo Show", 2, 3, "2:3", str(self.root), 4)
+        record.assert_called_once_with("idx", "Demo Show", "Demo Show", 2, 3, "2:3", str(self.root), 4,
+                                       poster_url="", media_type="tv")
 
 
 if __name__ == "__main__":

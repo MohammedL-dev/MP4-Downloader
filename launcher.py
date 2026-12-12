@@ -32,12 +32,27 @@ def show_error(title, message):
 
 
 def main():
-    # Set environment variables for embedded python and browser runtime
+    # Set user data paths before any module opens settings, databases, caches or profiles.
+    try:
+        from app_data import configure_user_data
+        data_dir = configure_user_data(APP_DIR)
+    except Exception as exc:
+        show_error("WitAnime Downloader - Data setup", f"Could not prepare your user data folder: {exc}\n\nYour existing files have not been deleted.")
+        return 1
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(APP_DIR / "browsers")
     python_dir = APP_DIR / "python"
     if python_dir.is_dir():
+        # The app imports Python packages directly; generated console wrappers in
+        # python/Scripts are build-machine artifacts and are intentionally not shipped.
         current_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{python_dir};{python_dir / 'Scripts'};{current_path}"
+        os.environ["PATH"] = f"{python_dir};{current_path}"
+
+    # Only a packaged launcher inside a complete installation is allowed to check
+    # for GitHub releases. Running the source tree stays independent of releases.
+    if getattr(sys, "frozen", False) and (APP_DIR / "WitAnime-Downloader-Setup.exe").is_file():
+        os.environ["WITDL_MANAGED_INSTALL"] = "1"
+    else:
+        os.environ.pop("WITDL_MANAGED_INSTALL", None)
 
     # Target script is witanime_gui.py (which handles webview launch + fallback)
     target_script = APP_DIR / "witanime_gui.py"
@@ -82,23 +97,32 @@ def main():
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         # Run process
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [py_bin, str(target_script)],
             cwd=str(APP_DIR),
+            env=os.environ.copy(),
             creationflags=creationflags
         )
+        pid_file = os.environ.get("WITDL_UPDATE_APP_PID_FILE")
+        if not pid_file:
+            pid_file = str(data_dir / "app.pid")
+        try:
+            Path(pid_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(pid_file).write_text(str(proc.pid), encoding="ascii")
+        except OSError:
+            pass
         return 0
     except Exception as exc:
         err_msg = traceback.format_exc()
         try:
-            (APP_DIR / "gui_error.log").write_text(err_msg, encoding="utf-8")
+            (data_dir / "logs" / "launcher_error.log").write_text(err_msg, encoding="utf-8")
         except Exception:
             pass
         show_error(
             "WitAnime Downloader - Startup Error",
             f"An error occurred while starting WitAnime Downloader:\n{exc}\n\n"
             "Your downloads and settings are completely safe.\n"
-            "Details have been recorded in gui_error.log."
+            "Details have been recorded in your user data logs folder."
         )
         return 1
 

@@ -79,6 +79,14 @@ class ClientTests(unittest.TestCase):
         with mock.patch("requests.get", return_value=Resp(200, {"results": []})):
             self.assertEqual(tc.search("zzzzqqq"), {"results": [], "total": 0})
 
+    def test_credentials_load_from_per_user_config_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "tmdb_config.json"
+            config.write_text(json.dumps({"token": "per-user-token"}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"TMDB_TOKEN": "", "TMDB_API_KEY": "",
+                                             "WITDL_TMDB_CONFIG": str(config)}):
+                self.assertEqual(tc.credentials(), ("per-user-token", ""))
+
     def test_auth_error_and_missing_key(self):
         with mock.patch("requests.get", return_value=Resp(401, {})):
             with self.assertRaises(tc.TmdbError) as cm:

@@ -93,7 +93,7 @@ def looks_like_challenge(text):
     return len(text or "") < 60000 and any(m in low for m in _CHALLENGE)
 
 
-def _fetch_with_browser(url):
+def _fetch_with_browser(url, _deadline=None):
     """Last resort when the site shows a robot check to plain requests: ask a hidden browser."""
     # Improvement 4: don't use browser fallback if rate-limited
     if cooldown.is_cooled_down(url):
@@ -108,6 +108,8 @@ def _fetch_with_browser(url):
     last = None
     with sync_playwright() as pw:
         for channel in (None, "msedge", "chrome"):
+            if _deadline is not None and time.time() > _deadline:
+                raise SiteError("The search took too long and was stopped. Try again in a moment.", "timeout")
             browser = None
             try:
                 kw = {"headless": True, "args": ["--disable-blink-features=AutomationControlled"]}
@@ -115,11 +117,14 @@ def _fetch_with_browser(url):
                     kw["channel"] = channel
                 browser = pw.chromium.launch(**kw)
                 page = browser.new_context(user_agent=UA, locale="ar").new_page()
-                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                budget = 30000 if _deadline is None else max(3000, min(30000, int((_deadline - time.time()) * 1000)))
+                page.goto(url, wait_until="domcontentloaded", timeout=budget)
                 for _ in range(15):                      # give an automatic check a few seconds to finish
                     text = page.content()
                     if not looks_like_challenge(text):
                         return text
+                    if _deadline is not None and time.time() > _deadline:
+                        break
                     page.wait_for_timeout(1000)
                 last = "robot check"
             except Exception as e:
@@ -160,6 +165,9 @@ def fetch_html(url, timeout=(10, 25), _deadline=None):
     if _deadline is not None and time.time() > _deadline:
         raise SiteError("The search took too long and was stopped.", "timeout")
     
+    if _deadline is not None:
+        left = max(2.0, _deadline - time.time())
+        timeout = (min(timeout[0], left), min(timeout[1], left))
     try:
         r = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
     except requests.exceptions.Timeout:
@@ -170,7 +178,12 @@ def fetch_html(url, timeout=(10, 25), _deadline=None):
     except requests.exceptions.RequestException as e:
         raise SiteError(f"The request to WitAnime failed: {e}", "error")
     text = r.content.decode("utf-8", "replace")
-    
+
+    # A search page that says "nothing matched" is a complete answer. Return it straight away instead of treating a
+    # 403/404/503 status as a robot check (which opened a hidden browser and made empty searches take minutes).
+    if "/search" in url and any(m in text for m in _ZERO_RESULTS_MARKERS):
+        return text
+
     # Improvement 4: detect rate limiting from response
     headers = dict(getattr(r, "headers", None) or {})
     if cooldown.from_response(url, r.status_code, headers, text):
@@ -190,7 +203,7 @@ def fetch_html(url, timeout=(10, 25), _deadline=None):
     if r.status_code == 429 or "error code: 1015" in text.lower():
         raise SiteError("The website is limiting requests. Wait a while before searching again.", "ratelimit")
     if r.status_code in (403, 503) or looks_like_challenge(text):
-        return _fetch_with_browser(url)
+        return _fetch_with_browser(url, _deadline)
     if r.status_code >= 400:
         raise SiteError(f"WitAnime answered with an error (HTTP {r.status_code}). Try again later.", "http")
     
@@ -393,6 +406,9 @@ def parse_search(page):
     return {"total": total, "results": results, "zero_confirmed": zero_confirmed, "status": status}
 
 
+SEARCH_BUDGET_SECONDS = 30
+
+
 def search(query, _deadline=None):
     """Search the site. Returns {"query", "total", "results", "status"}; raises SiteError.
 
@@ -410,6 +426,8 @@ def search(query, _deadline=None):
     if cached is not None:
         return cached
 
+    if _deadline is None:
+        _deadline = time.time() + SEARCH_BUDGET_SECONDS
     try:
         page = fetch_html(search_url(q), _deadline=_deadline)
     except SiteError:

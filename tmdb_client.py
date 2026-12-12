@@ -9,7 +9,7 @@ tmdb_client.py - The Movie Database (TMDB) search + details. No GUI, no 111477 l
 
 Credentials (first one found wins):
   1. environment variables  TMDB_TOKEN (v4 "API Read Access Token")  or  TMDB_API_KEY (v3 key)
-  2. tmdb_config.json next to this file: {"token": "...", "api_key": "..."}
+  2. the per-user tmdb_config.json: {"token": "...", "api_key": "..."}
 
 Politeness: a short gap between requests, an in-memory cache, and a back-off that honours "Retry-After"
 when TMDB answers 429. Nothing here tries to get around a limit.
@@ -53,7 +53,8 @@ def credentials():
     key = os.environ.get("TMDB_API_KEY", "").strip()
     if not (token or key):
         try:
-            cfg = json.loads((APP_DIR / "tmdb_config.json").read_text(encoding="utf-8-sig"))
+            config_path = Path(os.environ.get("WITDL_TMDB_CONFIG") or (APP_DIR / "tmdb_config.json"))
+            cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
             token = str(cfg.get("token") or cfg.get("read_access_token") or "").strip()
             key = str(cfg.get("api_key") or "").strip()
         except (OSError, ValueError):

@@ -4,6 +4,7 @@ WitAnime Downloader - simple window (no terminal needed).
 It runs witanime_dl.py in the background and shows its messages here.
 """
 import codecs
+import ctypes
 import importlib.util
 import json
 import os
@@ -17,11 +18,17 @@ import traceback
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
+from app_data import mark_startup_ready
 SCRIPT = APP_DIR / "witanime_dl.py"
 SCRIPT_INDEX = APP_DIR / "index_dl.py"
-SETTINGS = APP_DIR / "settings.json"
+SETTINGS = Path(os.environ.get("WITDL_SETTINGS") or (APP_DIR / "settings.json"))
 IS_WIN = os.name == "nt"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+if IS_WIN:
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("WitAnime.Downloader")
+    except Exception:
+        pass
 
 URL_RE = re.compile(r"https?://[^/\s]+/watch/([^/?#\s]+)/(\d+)")
 
@@ -151,6 +158,11 @@ def main():
         return
     root._lock = lock  # keep the socket alive for as long as the window exists
     root.title("WitAnime Downloader")
+    if IS_WIN:
+        try:
+            root.iconbitmap(default=str(APP_DIR / "ui" / "icon-window.ico"))
+        except Exception:
+            pass
     root.geometry("820x880")
     root.minsize(720, 700)
 
@@ -483,7 +495,8 @@ def main():
     def save_settings():
         try:
             dirs[cur_source["k"]] = dir_var.get()
-            SETTINGS.write_text(json.dumps({**idx.settings(), "source": cur_source["k"], "dir_idx": dirs["idx"],
+            SETTINGS.write_text(json.dumps({**idx.settings(), "minimum_free_disk_space_mb": saved.get("minimum_free_disk_space_mb", 300),
+                "source": cur_source["k"], "dir_idx": dirs["idx"],
                 "url": url_var.get(), "start": start_var.get(), "end": end_var.get(),
                 "quality": quality_var.get(), "server_checks": {k: v.get() for k, v in host_vars.items()},
                 "server_order": order_var.get(), "parallel": parallel_var.get(),
@@ -512,24 +525,29 @@ def main():
                 base_dir.mkdir(parents=True, exist_ok=True)
                 free = shutil.disk_usage(base_dir).free
                 need = sum(it.get("size", 0) for it in plan["items"])
-                if need and free < need:
+                min_free_mb = max(0, min(1048576, int(saved.get("minimum_free_disk_space_mb", 300) or 0)))
+                reserve = min_free_mb * 1024 ** 2
+                if need and free < need + reserve:
                     fit, acc = 0, 0
                     for it in plan["items"]:
                         acc += it.get("size", 0)
-                        if acc > free - 300 * 1024 ** 2:
+                        if acc > max(0, free - reserve):
                             break
                         fit += 1
+                    reserve_label = f"{min_free_mb} MB" if min_free_mb else "disabled"
                     if not messagebox.askokcancel(
                             "Not enough free space",
                             f"You selected about {index_core.fmt_size(need)} but this disk only has "
-                            f"{index_core.fmt_size(free)} free.\n\nIt will download the episodes in order "
-                            f"(about {fit} of {len(plan['items'])} fit) and stop when the disk is full.\n\nContinue?"):
+                            f"{index_core.fmt_size(free)} free.\nYour Minimum free disk space setting is {reserve_label}.\n\n"
+                            f"It will download the episodes in order (about {fit} of {len(plan['items'])} fit) "
+                            f"and stop when the reserve is reached.\n\nChange this in Settings, set it to 0 MB to disable, "
+                            f"or choose another drive. Continue?"):
                         return
             except Exception:
                 pass
         try:
             base_dir.mkdir(parents=True, exist_ok=True)
-            plan_file = APP_DIR / "plan_111477.json"
+            plan_file = Path(os.environ.get("WITDL_PLAN_FILE") or (APP_DIR / "plan_111477.json"))
             index_core.dump_json(plan_file, plan)
         except Exception as e:
             messagebox.showerror("Folder problem", f"Cannot use this folder:\n{e}")
@@ -545,6 +563,7 @@ def main():
         if showbrowser_var.get():
             cmd.append("--show-browser")
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PLAYWRIGHT_BROWSERS_PATH=str(APP_DIR / "browsers"))
+        env["WITDL_MIN_FREE_BYTES"] = str(reserve)
         text.configure(state="normal")
         text.delete("1.0", "end")
         text.configure(state="disabled")
@@ -685,11 +704,14 @@ def main():
     root.after(100, poll)
     root.after(100, poll_helper)
     show_source()
+    mark_startup_ready()
     root.mainloop()
 
 
 if __name__ == "__main__":
     try:
+        from app_data import register_running_process
+        register_running_process()
         # The modern window (app.py: HTML interface in Edge WebView2) is tried first. If it cannot start on this PC
         # (pywebview / WebView2 missing) the classic Tk window below opens instead, so the program always opens.
         # Set WITDL_CLASSIC=1 to force the classic window.
@@ -707,7 +729,7 @@ if __name__ == "__main__":
     except Exception:
         err = traceback.format_exc()
         try:
-            (APP_DIR / "gui_error.log").write_text(err, encoding="utf-8")
+            (Path(os.environ.get("WITDL_LOG_DIR") or APP_DIR) / "gui_error.log").write_text(err, encoding="utf-8")
         except Exception:
             pass
         try:

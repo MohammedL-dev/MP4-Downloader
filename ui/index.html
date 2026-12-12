@@ -1,14 +1,22 @@
 <!doctype html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="light" data-palette="slate">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#15181e" media="(prefers-color-scheme: dark)">
 <title>WitAnime Downloader</title>
-<link rel="icon" type="image/png" href="icon-sparkle.png">
+<link rel="icon" href="../logo-pack/favicon.ico">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700;800&family=Instrument+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="redesign.css">
+<link rel="stylesheet" href="palettes.css">
 </head>
 <body>
-<a class="skip-link" href="#mainContent">Skip to main content</a>
+<a class="skip-link" href="#mainContent">Skip to Main Content</a>
 <!-- Icons: Lucide (lucide.dev, ISC licence) - embedded offline subset -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="i-plus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="M12 8v8"/></symbol>
@@ -55,11 +63,15 @@
   <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></symbol>
   <symbol id="i-library" viewBox="0 0 24 24"><path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/></symbol>
   <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+
+  <!-- WitAnime logo: the hand mark only; fills with currentColor so it follows the active color theme -->
+  <symbol id="wit-logo" viewBox="134 37 731 950" style="fill:currentColor;stroke:none"><path fill-rule="evenodd" d="M144 622V259.5A58.5 58.5 0 0 1 261 259.5V358.65A355.3 355.3 0 0 1 352 298.76V105.5A58.5 58.5 0 0 1 469 105.5V268.01A355.3 355.3 0 0 1 545 269.63V231.5A58.5 58.5 0 0 1 662 231.5V306.04A355.3 355.3 0 0 1 738 358.65V325.5A58.5 58.5 0 0 1 855 325.5V622A355.3 355.3 0 0 1 144 622ZM738 153.5A58.5 58.5 0 0 1 855 153.5V191.5A58.5 58.5 0 0 1 738 191.5ZM421.04 520.26A8.25 8.25 0 0 1 429.3 512.01L569.7 512.01A8.25 8.25 0 0 1 577.96 520.26L577.96 609.16L635.3 609.16A8.25 8.25 0 0 1 641.24 623.15L505.44 763.79A8.25 8.25 0 0 1 493.56 763.79L357.76 623.15A8.25 8.25 0 0 1 363.7 609.16L421.04 609.16ZM368.5 777H631.5A17.5 17.5 0 0 1 631.5 812H368.5A17.5 17.5 0 0 1 368.5 777Z"/></symbol>
 </svg>
 
 <div class="app">
+  <div id="updateBanner" class="update-banner" hidden role="region" aria-label="Application update"></div>
   <aside class="sidebar">
-    <div class="brand"><div class="brand-logo"><img src="icon-sparkle.png" alt="" class="brand-icon"></div><span>WitAnime<br><span style="font-weight:500;color:var(--muted);font-size:12px">Media Manager</span></span></div>
+    <div class="brand"><div class="brand-logo"><svg class="brand-icon" viewBox="0 0 731 950" aria-hidden="true"><use href="#wit-logo"/></svg></div><span translate="no">WitAnime<br><span class="brand-sub">Media Manager</span></span></div>
     <nav class="nav" aria-label="Main">
       <button data-nav="new" title="Download" aria-label="Download" aria-current="page"><svg class="i"><use href="#i-download"/></svg><span class="t">Download</span></button>
       <button data-nav="queue" title="Queue" aria-label="Queue"><svg class="i"><use href="#i-list"/></svg><span class="t">Queue</span><i class="dot" id="queueDot" hidden></i></button>
@@ -110,7 +122,7 @@
             <label class="sr-only" for="mainQuery">Search anime, series or movies, or paste a supported URL</label>
             <div class="input-wrap">
               <svg class="i lead" aria-hidden="true"><use href="#i-search"/></svg>
-              <input id="mainQuery" class="input has-lead" type="search" spellcheck="false" autocomplete="off" maxlength="500" placeholder="Type an anime title (e.g. Solo Leveling) or paste a link">
+              <input id="mainQuery" class="input has-lead" type="search" spellcheck="false" autocomplete="off" maxlength="500" placeholder="e.g. Solo Leveling, or paste a link…" enterkeyhint="search">
             </div>
             <label class="sr-only" for="idxCat">Media category</label>
             <!-- Category dropdown only visible when 111477 is selected -->
@@ -123,6 +135,14 @@
           <div id="mainSearchStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
           <!-- Shared Search Results -->
           <div id="mainResults" style="margin-top:14px" aria-busy="false"></div>
+          <div class="start-hint">
+            <h2>Find it, pick episodes, download.</h2>
+            <ol>
+              <li><span><b>Choose a source.</b>WitAnime for anime with Arabic subtitles built in; 111477 for series, dramas and movies.</span></li>
+              <li><span><b>Search by title, or paste a link.</b>Pick the right poster from the results.</span></li>
+              <li><span><b>Select episodes.</b>“Select Next Batch” skips anything you already have on disk or downloaded before.</span></li>
+            </ol>
+          </div>
         </div>
 
         <!-- Active Show Workflow (Displayed once a show is chosen) -->
@@ -236,16 +256,15 @@
   </ol>
   <div class="kv"><div id="aboutInfo"></div>
   <div style="margin-top:6px">If something does not open or work: run <b>Repair setup.bat</b>. Send <b>gui_error.log</b> for assistance.</div></div>
-  <div class="acts"><button class="btn" id="openAppDir"><svg class="i sm"><use href="#i-folder-open"/></svg>Open program folder</button><button class="btn primary" id="helpClose">Close</button></div>
+  <div class="acts"><button class="btn" id="openAppDir"><svg class="i sm"><use href="#i-folder-open"/></svg>Open Program Folder</button><button class="btn primary" id="helpClose">Close</button></div>
 </div></dialog>
 
 <!-- First-Run Setup Wizard Dialog -->
 <dialog id="wizardDlg" class="wide wizard-dlg" aria-labelledby="wizHeading" aria-describedby="wizSubheading"><div class="dlg wizard-wrap">
   <div class="wizard-header">
     <div class="wizard-title-group">
-      <span class="wizard-badge">FIRST-TIME SETUP</span>
-      <h2 id="wizHeading" style="margin-top:6px">Welcome to WitAnime Downloader!</h2>
-      <p class="muted" id="wizSubheading">Let's set your preferences in 5 quick steps. You can change these anytime in Settings.</p>
+      <h2 id="wizHeading">Welcome to WitAnime Downloader</h2>
+      <p class="muted" id="wizSubheading">Let’s set your preferences in 5 quick steps. You can change these anytime in Settings.</p>
     </div>
     <div class="wizard-progress" aria-label="Setup progress"><span id="wizStepCount" class="small muted">Step 1 of 5</span></div>
     <div class="wizard-steps-indicator" id="wizStepDots" aria-hidden="true">
@@ -271,13 +290,13 @@
         <div class="field" style="margin-top:14px">
           <div class="input-wrap">
             <svg class="i lead"><use href="#i-folder"/></svg>
-            <input id="wizDestPath" class="input has-lead" type="text" spellcheck="false" autocomplete="off" aria-label="WitAnime download folder">
+            <input id="wizDestPath" class="input has-lead" type="text" spellcheck="false" autocomplete="off" aria-label="WitAnime download folder" name="wit_download_folder">
           </div>
-          <button class="btn" type="button" id="wizDestBrowse"><svg class="i sm"><use href="#i-folder-open"/></svg>Browse...</button>
+          <button class="btn" type="button" id="wizDestBrowse"><svg class="i sm"><use href="#i-folder-open"/></svg>Browse…</button>
         </div>
         <div class="wiz-disk-info" id="wizDiskInfo">
           <svg class="i sm"><use href="#i-info"/></svg>
-          <span id="wizDiskText">Checking available drive space...</span>
+          <span id="wizDiskText">Checking available drive space…</span>
         </div>
         <p class="help" style="margin-top:10px">This folder is used for WitAnime downloads. Your separate 111477 destination stays unchanged and can be edited in Settings.</p>
       </div>
@@ -394,19 +413,19 @@
           <div class="wiz-audio-grid" role="radiogroup" aria-labelledby="wizAudioHeading">
             <div class="wiz-pill-card active" data-audio="Japanese">
               <input type="radio" name="wizAudio" value="Japanese" id="waJp" checked>
-              <label for="waJp">🇯🇵 Japanese (Original Anime)</label>
+              <label for="waJp">Japanese (Original Anime)</label>
             </div>
             <div class="wiz-pill-card" data-audio="Arabic">
               <input type="radio" name="wizAudio" value="Arabic" id="waAr">
-              <label for="waAr">🇸🇦 Arabic Dubbed</label>
+              <label for="waAr">Arabic Dubbed</label>
             </div>
             <div class="wiz-pill-card" data-audio="English">
               <input type="radio" name="wizAudio" value="English" id="waEn">
-              <label for="waEn">🇬🇧 English Dubbed</label>
+              <label for="waEn">English Dubbed</label>
             </div>
             <div class="wiz-pill-card" data-audio="">
               <input type="radio" name="wizAudio" value="" id="waAny">
-              <label for="waAny">🌐 Any / Original</label>
+              <label for="waAny">Any / Original</label>
             </div>
           </div>
         </div>
@@ -443,7 +462,7 @@
   </div>
 
   <div class="wizard-footer">
-    <button class="btn" type="button" id="wizSkipBtn">Skip to review</button>
+    <button class="btn" type="button" id="wizSkipBtn">Skip to Review</button>
     <div class="spacer"></div>
     <button class="btn" type="button" id="wizBackBtn" style="display:none">Back</button>
     <button class="btn primary" type="button" id="wizNextBtn">Next &rarr;</button>

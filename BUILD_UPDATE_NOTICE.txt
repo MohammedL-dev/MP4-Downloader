@@ -16,4 +16,6 @@ Local settings, session credentials, TMDB keys, download history databases, and 
 are not included in this archive. The app recreates its local state on first run. Add
 your own TMDB token/key in the app's settings or the local tmdb_config.json file.
 
-The supplied sparkles icon remains in ui/icon.ico and is used by build_distribution.py.
+The COLOR executable/installer/shortcut icon is ui/icon.ico. The WHITE runtime window and
+sidebar logo are ui/icon-window.ico and logo-pack/white/logo-white-64.png. The favicon
+uses logo-pack/favicon.ico; build_windows_release.py packages all referenced logo assets.
