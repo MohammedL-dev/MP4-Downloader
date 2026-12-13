@@ -11,6 +11,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import uuid
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -34,7 +35,7 @@ def get_connection(db_path=None) -> sqlite3.Connection:
     return conn
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MIGRATIONS = {
     1: """
@@ -146,6 +147,13 @@ MIGRATIONS = {
     ALTER TABLE download_history ADD COLUMN media_type TEXT DEFAULT '';
     UPDATE download_history SET media_type = CASE WHEN source = 'wit' THEN 'anime' ELSE 'tv' END
       WHERE media_type IS NULL OR media_type = '';
+    """,
+    4: """
+    ALTER TABLE library_items ADD COLUMN added_at REAL DEFAULT 0;
+    ALTER TABLE library_items ADD COLUMN category_override TEXT DEFAULT '';
+    ALTER TABLE library_items ADD COLUMN history_source TEXT DEFAULT '';
+    ALTER TABLE library_items ADD COLUMN history_show_id TEXT DEFAULT '';
+    UPDATE library_items SET added_at = last_scanned WHERE added_at IS NULL OR added_at = 0;
     """
 }
 
@@ -160,7 +168,25 @@ def init_db(db_path=None):
             applied = {r[0] for r in cur.fetchall()}
             for v in range(1, SCHEMA_VERSION + 1):
                 if v not in applied and v in MIGRATIONS:
-                    conn.executescript(MIGRATIONS[v])
+                    if v == 4:
+                        # Standalone legacy history stores do not have the Library's
+                        # base table. Apply this metadata migration only when present.
+                        has_library = conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_items'"
+                        ).fetchone()
+                        if has_library:
+                            columns = {row[1] for row in conn.execute("PRAGMA table_info(library_items)").fetchall()}
+                            for name, declaration in (
+                                ("added_at", "REAL DEFAULT 0"),
+                                ("category_override", "TEXT DEFAULT ''"),
+                                ("history_source", "TEXT DEFAULT ''"),
+                                ("history_show_id", "TEXT DEFAULT ''"),
+                            ):
+                                if name not in columns:
+                                    conn.execute(f"ALTER TABLE library_items ADD COLUMN {name} {declaration}")
+                            conn.execute("UPDATE library_items SET added_at = last_scanned WHERE added_at IS NULL OR added_at = 0")
+                    else:
+                        conn.executescript(MIGRATIONS[v])
                     conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);", (v, time.time()))
             conn.commit()
         finally:
@@ -233,6 +259,15 @@ CREATE TABLE IF NOT EXISTS history_suppressed (
     episode_key TEXT NOT NULL,
     PRIMARY KEY (source, show_key, episode_key)
 );
+CREATE TABLE IF NOT EXISTS history_deleted (
+    batch_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    show_key TEXT NOT NULL,
+    show_id TEXT NOT NULL,
+    deleted_at REAL NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_history_deleted_lookup ON history_deleted(source, show_key, deleted_at);
 """
 _HISTORY_COLUMNS = (("poster_url", "TEXT DEFAULT ''"), ("media_type", "TEXT DEFAULT ''"),
                     ("show_key", "TEXT DEFAULT ''"), ("origin", "TEXT DEFAULT 'download'"))
@@ -561,11 +596,17 @@ def list_history_shows(db_path=None) -> list:
     conn = get_history_connection(db_path)
     try:
         shows = {}
-        for r in conn.execute("SELECT source, show_id, show_title, media_type, show_key, file_path FROM download_history "
+        for r in conn.execute("SELECT source, show_id, show_title, media_type, show_key, file_path, poster_url FROM download_history "
                               "ORDER BY downloaded_at DESC, id DESC").fetchall():
             s = shows.setdefault((r["source"], r["show_key"]), {
                 "source": r["source"], "show_id": r["show_id"], "show_title": r["show_title"],
-                "media_type": r["media_type"] or "", "paths": []})
+                "media_type": r["media_type"] or "", "poster_url": r["poster_url"] or "", "paths": []})
+            if not s["poster_url"] and r["poster_url"]:
+                s["poster_url"] = r["poster_url"]
+            if not s["show_title"] and r["show_title"]:
+                s["show_title"] = r["show_title"]
+            if not s["media_type"] and r["media_type"]:
+                s["media_type"] = r["media_type"]
             if r["file_path"] and r["file_path"] not in s["paths"]:
                 s["paths"].append(r["file_path"])
         return list(shows.values())
@@ -589,16 +630,61 @@ def set_download_history_poster(source: str, show_id: str, poster_url: str, medi
 
 
 def clear_download_history(source: str, show_id: str, db_path=None) -> bool:
-    """Forget a show (the user asked). The disk scan will not bring it back until something new is downloaded."""
+    """Soft-delete a show from active History, retaining a restorable snapshot."""
     with _write_lock:
         conn = get_history_connection(db_path)
         try:
             key = canonical_show_key(source, show_id)
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM download_history WHERE source=? AND show_key=? ORDER BY downloaded_at, id",
+                (str(source), key),
+            ).fetchall()]
+            if rows:
+                conn.execute(
+                    "INSERT INTO history_deleted(batch_id, source, show_key, show_id, deleted_at, payload_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (uuid.uuid4().hex, str(source), key, str(show_id), time.time(),
+                     json.dumps(rows, ensure_ascii=False)),
+                )
             conn.execute("DELETE FROM download_history WHERE source=? AND show_key=?;", (str(source), key))
             conn.execute("INSERT OR IGNORE INTO history_suppressed(source, show_key, episode_key) VALUES (?, ?, '*')",
                          (str(source), key))
             conn.commit(); return True
         except Exception:
+            return False
+        finally:
+            conn.close()
+
+
+def restore_download_history(source: str, show_id: str, db_path=None) -> bool:
+    """Restore the most recently removed History snapshot without overwriting newer downloads."""
+    with _write_lock:
+        conn = get_history_connection(db_path)
+        try:
+            key = canonical_show_key(source, show_id)
+            deleted = conn.execute(
+                "SELECT batch_id, payload_json FROM history_deleted WHERE source=? AND show_key=? "
+                "ORDER BY deleted_at DESC LIMIT 1", (str(source), key),
+            ).fetchone()
+            if not deleted:
+                return False
+            rows = json.loads(deleted["payload_json"] or "[]")
+            columns = ("source", "show_id", "show_title", "season", "episode", "episode_end",
+                       "episode_key", "file_path", "downloaded_at", "poster_url", "media_type",
+                       "show_key", "origin")
+            marks = ",".join("?" for _ in columns)
+            for row in rows:
+                values = [row.get(column) for column in columns]
+                conn.execute(
+                    f"INSERT OR IGNORE INTO download_history ({','.join(columns)}) VALUES ({marks})", values
+                )
+            conn.execute("DELETE FROM history_deleted WHERE batch_id=?", (deleted["batch_id"],))
+            conn.execute("DELETE FROM history_suppressed WHERE source=? AND show_key=? AND episode_key='*'",
+                         (str(source), key))
+            conn.commit()
+            return True
+        except Exception:
+            logging.getLogger(__name__).exception("Could not restore removed download history")
             return False
         finally:
             conn.close()

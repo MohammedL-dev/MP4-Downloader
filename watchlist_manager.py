@@ -16,12 +16,33 @@ import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Callable
+from urllib.parse import quote, unquote, urlparse
 
 import cooldown
 import db
 from queue_manager import QueueManager
 
 logger = logging.getLogger("watchlist_manager")
+
+
+def _watchlist_source_id(source: str, raw_id: str) -> str:
+    """Store a stable show identifier rather than the first episode URL."""
+    raw_id = str(raw_id or "").strip()
+    parsed = urlparse(raw_id)
+    if source == "wit" and parsed.scheme in ("http", "https"):
+        parts = [unquote(part) for part in parsed.path.split("/") if part]
+        if len(parts) >= 2 and parts[0].lower() in {"watch", "anime"}:
+            return parts[1]
+    return raw_id
+
+
+def _watchlist_url(source: str, source_id: str) -> str:
+    raw = str(source_id or "").strip()
+    if raw.lower().startswith(("http://", "https://")):
+        return raw
+    if source == "wit" and raw:
+        return f"https://witanime.site/watch/{quote(raw, safe='')}/1"
+    return raw
 
 
 class WatchlistManager:
@@ -58,8 +79,8 @@ class WatchlistManager:
         """
         now = time.time()
         source = item.get("source", "wit")
-        source_id = str(item.get("source_id", "")).strip()
-        media_type = item.get("media_type", "anime")
+        source_id = _watchlist_source_id(source, item.get("source_id") or item.get("url") or "")
+        media_type = item.get("media_type") or ("anime" if source == "wit" else "tv")
         title = item.get("title", "Untitled")
         poster_url = item.get("poster_url", "")
         auto_check = 1 if item.get("auto_check", True) else 0
@@ -67,6 +88,12 @@ class WatchlistManager:
         quality_pref = item.get("quality_pref", "")
         audio_pref = item.get("audio_pref", "")
         known_eps = item.get("known_episodes", [])
+        if not known_eps:
+            # When a user follows a show, its already-published episodes are
+            # the baseline. Only releases after this point should be new.
+            latest = item.get("latest_episode")
+            if str(latest or "").isdigit():
+                known_eps = [str(n) for n in range(1, max(0, min(int(latest), 9999)) + 1)]
         known_json = json.dumps(known_eps, ensure_ascii=False)
         last_ep = str(known_eps[-1]) if known_eps else ""
 
@@ -93,7 +120,8 @@ class WatchlistManager:
                      auto_check, auto_queue, quality_pref, audio_pref,
                      now, last_ep, known_json, now)
                 )
-                show_id = cur.lastrowid
+                row = conn.execute("SELECT id FROM watchlist WHERE source=? AND source_id=?", (source, source_id)).fetchone()
+                show_id = int(row[0]) if row else int(cur.lastrowid or 0)
                 conn.commit()
                 return show_id
             finally:
@@ -124,6 +152,9 @@ class WatchlistManager:
                     d["new_episodes"] = json.loads(d.pop("new_episodes_json") or "[]")
                 except Exception:
                     d["new_episodes"] = []
+                d["url"] = _watchlist_url(d.get("source", ""), d.get("source_id", ""))
+                d["has_new"] = bool(d["new_episodes"])
+                d["latest_episode"] = d.get("last_episode") or ""
                 rows.append(d)
             return rows
         finally:
@@ -145,6 +176,9 @@ class WatchlistManager:
                 d["new_episodes"] = json.loads(d.pop("new_episodes_json") or "[]")
             except Exception:
                 d["new_episodes"] = []
+            d["url"] = _watchlist_url(d.get("source", ""), d.get("source_id", ""))
+            d["has_new"] = bool(d["new_episodes"])
+            d["latest_episode"] = d.get("last_episode") or ""
             return d
         finally:
             conn.close()
@@ -166,8 +200,21 @@ class WatchlistManager:
             finally:
                 conn.close()
 
-    def clear_new_episodes(self, show_id: int) -> bool:
-        """Mark all new episodes as acknowledged/known."""
+    def acknowledge_download(self, source: str, show_id: str, episode_key: str) -> int:
+        """Clear a watched-list badge only after that exact episode has finished downloading."""
+        target = db.canonical_show_key(source, show_id)
+        cleared = 0
+        for show in self.get_all():
+            if show.get("source") != source:
+                continue
+            if db.canonical_show_key(source, show.get("source_id")) != target:
+                continue
+            if self.clear_new_episodes(int(show["id"]), [str(episode_key)]):
+                cleared += 1
+        return cleared
+
+    def clear_new_episodes(self, show_id: int, episode_keys=None) -> bool:
+        """Acknowledge all pending episodes, or only episodes successfully queued."""
         with db._write_lock:
             conn = db.get_connection(self.db_path)
             try:
@@ -177,11 +224,15 @@ class WatchlistManager:
                     return False
                 known = json.loads(row[0] or "[]")
                 new_eps = json.loads(row[1] or "[]")
-                combined = sorted(list(set(known + new_eps)), key=lambda x: int(x) if str(x).isdigit() else str(x))
+                acknowledged = set(map(str, episode_keys)) if episode_keys is not None else set(map(str, new_eps))
+                newly_known = [ep for ep in new_eps if str(ep) in acknowledged]
+                remaining = [ep for ep in new_eps if str(ep) not in acknowledged]
+                combined = sorted(list(set(map(str, known + newly_known))),
+                                   key=lambda x: (0, int(x)) if x.isdigit() else (1, x))
                 last_ep = str(combined[-1]) if combined else ""
                 conn.execute(
-                    "UPDATE watchlist SET known_episodes_json = ?, new_episodes_json = '[]', last_episode = ? WHERE id = ?;",
-                    (json.dumps(combined, ensure_ascii=False), last_ep, show_id)
+                    "UPDATE watchlist SET known_episodes_json = ?, new_episodes_json = ?, last_episode = ? WHERE id = ?;",
+                    (json.dumps(combined, ensure_ascii=False), json.dumps(remaining, ensure_ascii=False), last_ep, show_id)
                 )
                 conn.commit()
                 return True
@@ -229,13 +280,19 @@ class WatchlistManager:
         all_new = list(existing_new.union(set(str(e) for e in found_new)))
         all_new.sort(key=lambda x: int(x) if str(x).isdigit() else str(x))
 
-        self._record_check_result(show_id, "ok", "", show["known_episodes"], all_new)
+        latest = available_eps[-1] if available_eps else show.get("last_episode", "")
+        self._record_check_result(show_id, "ok", "", show["known_episodes"], all_new, latest_episode=latest)
 
         # 3. Notification & Auto-Queue
+        queued_eps = []
         if found_new:
             self._notify_new_episodes(show, found_new)
             if show["auto_queue"] and self.queue_mgr:
-                self._auto_queue_episodes(show, found_new)
+                queued_eps = self._auto_queue_episodes(show, found_new)
+                if queued_eps:
+                    self.clear_new_episodes(show_id, queued_eps)
+                    queued_set = set(queued_eps)
+                    all_new = [ep for ep in all_new if ep not in queued_set]
 
         return {
             "ok": True,
@@ -243,7 +300,9 @@ class WatchlistManager:
             "title": show["title"],
             "new_count": len(all_new),
             "new_episodes": all_new,
-            "latest": available_eps[-1] if available_eps else ""
+            "has_new": bool(all_new),
+            "queued_count": len(queued_eps),
+            "latest": latest,
         }
 
     def check_all(self) -> Dict[str, Any]:
@@ -276,7 +335,8 @@ class WatchlistManager:
 
         return []
 
-    def _record_check_result(self, show_id: int, status: str, error: str, known_eps: List[Any], new_eps: List[Any]):
+    def _record_check_result(self, show_id: int, status: str, error: str, known_eps: List[Any], new_eps: List[Any],
+                             latest_episode=None):
         now = time.time()
         with db._write_lock:
             conn = db.get_connection(self.db_path)
@@ -285,10 +345,11 @@ class WatchlistManager:
                     """
                     UPDATE watchlist
                     SET last_checked = ?, check_status = ?, check_error = ?,
-                        new_episodes_json = ?
+                        new_episodes_json = ?, last_episode = CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE last_episode END
                     WHERE id = ?;
                     """,
-                    (now, status, error, json.dumps(new_eps, ensure_ascii=False), show_id)
+                    (now, status, error, json.dumps(new_eps, ensure_ascii=False), latest_episode,
+                     str(latest_episode or ""), str(latest_episode or ""), show_id)
                 )
                 conn.commit()
             finally:
@@ -311,13 +372,14 @@ class WatchlistManager:
     def _auto_queue_episodes(self, show: Dict[str, Any], new_eps: List[str]):
         """Queue new episodes into QueueManager automatically."""
         if not self.queue_mgr or not new_eps:
-            return
+            return []
 
         from app_backend import Settings, DEFAULTS
         st = Settings().snapshot()
         dest_base = Path(st.get("dir", Path.home() / "Downloads" / "WitAnime"))
         out_dir = str(dest_base / show["source_id"])
 
+        queued = []
         for ep in new_eps:
             try:
                 ep_num = int(ep)
@@ -333,7 +395,7 @@ class WatchlistManager:
                 "servers": ",".join(st.get("server_priority", ["mediafire", "workupload", "gofile", "wahmi"])),
                 "parallel": 1,
             }
-            self.queue_mgr.add({
+            item_id = self.queue_mgr.add({
                 "source": "wit",
                 "media_type": "anime",
                 "title": f"{show['title']} - Ep {ep}",
@@ -344,6 +406,9 @@ class WatchlistManager:
                 "priority": 0,
                 "payload": payload
             })
+            if item_id:
+                queued.append(str(ep))
+        return queued
 
     def _auto_check_loop(self):
         while not self._stop_event.is_set():

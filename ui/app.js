@@ -102,11 +102,14 @@ const S = {
   job: null, jobStarted: null, logSeq: 0, logText: '', lastStart: null, unseen: null, openWhy: new Set(), prevStatus: null,
   smartProfile: null, updateInfo: null,
   queue: [], watchlist: [], library: [], libraryCat: 'all', librarySearch: '', libraryMissingOnly: false,
-  libraryScanning: false, libraryScanError: '', libraryScanProgress: null, libraryAutoScanAttempted: false, libraryRequestId: 0, libraryTrigger: null, activeMissing: null,
+  libraryScanning: false, libraryScanError: '', libraryScanProgress: null, libraryAutoScanAttempted: false, libraryRequestId: 0, libraryScanned: false,
+  libraryInsights: new Map(), libraryInsightFailed: new Set(), libraryHistory: null, libraryPosters: null, libraryPosterMiss: new Set(), libraryEnrichRun: 0, libraryPosterRun: 0, libraryVisit: 0, libraryPosterBackoff: 0, activeLibraryItem: null,
+  libraryTitleId: null, libraryTitleData: null, libraryTitleView: { season: null, filter: 'all' }, libraryTitlePushed: false, libraryListScroll: 0,
   downloadActionPending: false, downloadActionMode: '',
   saveStatus: { state: 'saved', message: 'Saved' }, saveSeq: 0,
   wizardValidationSeq: 0, wizardValidation: { pending: false, valid: false, path: '' },
-  history: { downloadedKeys: new Set(), onDiskKeys: new Set(), batchSize: 7, loading: false, groups: [], search: '', sort: 'recent' },
+  history: { downloadedKeys: new Set(), onDiskKeys: new Set(), batchSize: 7, loading: false, groups: [], search: '', sort: 'recent', src: 'all' },
+  watchlistFilter: 'all', watchlistLoaded: false, watchlistNote: '', watchlistError: '', watchlistTiming: null, watchlistDownloadTarget: null, histDlg: null,
   subDiscovery: { phase: 'idle', found: false, languages: [], coverage: {}, selectedLangs: [], confirmed: false,
                   skipped: false, error: '', key: '', tok: 0 },
 };
@@ -161,10 +164,24 @@ const joinPath = (base, name) => {
 };
 
 // ---------------------------------------------------------------------------------------- theme
+const PALETTES = [{"id":"slate","name":"Slate","light":{"bg":"#f4f4f6","surface":"#fdfdfd","sidebar":"#e8eaed","text":"#191b1f","muted":"#4f5564","accent":"#213ade","soft":"#e5e8fa","border":"#dddfe4"},"dark":{"bg":"#14161a","surface":"#1b1d22","sidebar":"#0f1013","text":"#eeeff2","muted":"#acb2be","accent":"#8c99ee","soft":"#34384f","border":"#2b2e36"}},{"id":"ember","name":"Ember","light":{"bg":"#f6f5f3","surface":"#fdfdfd","sidebar":"#eeebe8","text":"#201c18","muted":"#67594c","accent":"#cc3b0f","soft":"#f8e8e3","border":"#e5e0dc"},"dark":{"bg":"#1a1714","surface":"#231f1a","sidebar":"#13110e","text":"#f2f0ed","muted":"#c0b5aa","accent":"#f27954","soft":"#513327","border":"#383029"}},{"id":"midnight","name":"Midnight","light":{"bg":"#f2f4f8","surface":"#fdfdfe","sidebar":"#e4e8f1","text":"#141924","muted":"#3e4f74","accent":"#0973a5","soft":"#e2eef4","border":"#d7ddea"},"dark":{"bg":"#10141e","surface":"#151b28","sidebar":"#0c0f16","text":"#ebeef4","muted":"#9faccb","accent":"#47bef5","soft":"#203f55","border":"#222b3f"}},{"id":"sakura","name":"Sakura","light":{"bg":"#f7f3f4","surface":"#fefdfd","sidebar":"#eee7e9","text":"#21171a","muted":"#694954","accent":"#c11f5b","soft":"#f7e5eb","border":"#e6dbdf"},"dark":{"bg":"#1b1316","surface":"#24191d","sidebar":"#140e10","text":"#f2edef","muted":"#c2a8b1","accent":"#eb84aa","soft":"#50313c","border":"#39282e"}},{"id":"violet","name":"Violet","light":{"bg":"#f4f3f7","surface":"#fdfdfe","sidebar":"#eae7ef","text":"#1b1622","muted":"#56476b","accent":"#7f2fda","soft":"#efe6fa","border":"#dfdae7"},"dark":{"bg":"#16121c","surface":"#1e1825","sidebar":"#100d14","text":"#efedf3","muted":"#b3a6c4","accent":"#bf97ed","soft":"#413451","border":"#2f273a"}},{"id":"amber","name":"Amber","light":{"bg":"#f6f5f3","surface":"#fefdfd","sidebar":"#eeebe7","text":"#211d18","muted":"#685d4b","accent":"#a66107","soft":"#f4ece2","border":"#e5e2dc"},"dark":{"bg":"#1b1813","surface":"#23201a","sidebar":"#13110e","text":"#f2f0ed","muted":"#c1b8a9","accent":"#f6a131","soft":"#523c1f","border":"#383329"}},{"id":"ocean","name":"Ocean","light":{"bg":"#f3f6f7","surface":"#fdfdfe","sidebar":"#e7ecee","text":"#171f21","muted":"#496169","accent":"#09758b","soft":"#e2eef1","border":"#dbe3e6"},"dark":{"bg":"#13191b","surface":"#192124","sidebar":"#0e1214","text":"#edf1f2","muted":"#a8bcc2","accent":"#2cd1f2","soft":"#1d4851","border":"#283539"}},{"id":"mono","name":"Mono","light":{"bg":"#f5f5f5","surface":"#ffffff","sidebar":"#ebebeb","text":"#171717","muted":"#575757","accent":"#1a1a1a","soft":"#efefef","border":"#e0e0e0"},"dark":{"bg":"#171717","surface":"#1f1f1f","sidebar":"#111111","text":"#f0f0f0","muted":"#b5b5b5","accent":"#f5f5f5","soft":"#383838","border":"#303030"}}];
+const DEFAULT_PALETTE = 'slate';
 function applyTheme() {
-  const t = S.st.theme || 'light';
+  const t = S.st.theme || 'system';
   const dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const pal = PALETTES.some(p => p.id === S.st.palette) ? S.st.palette : DEFAULT_PALETTE;
+  document.documentElement.dataset.palette = pal;
+}
+function paletteGridHtml() {
+  const mode = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+  const cur = PALETTES.some(p => p.id === S.st.palette) ? S.st.palette : DEFAULT_PALETTE;
+  return PALETTES.map(p => {
+    const c = p[mode], on = p.id === cur;
+    return `<button type="button" class="swatch" role="radio" tabindex="${on ? 0 : -1}" aria-checked="${on}" data-act="setpalette" data-id="${p.id}" aria-label="${esc(p.name)} color theme">
+      <span class="sw-preview" style="--sw-bg:${c.bg};--sw-side:${c.sidebar};--sw-surface:${c.surface};--sw-line:${c.border};--sw-text:${c.muted};--sw-accent:${c.accent};--sw-soft:${c.soft}" aria-hidden="true"><i class="sw-side"><b></b><b class="on"></b><b></b></i><span class="sw-main"><i class="sw-title"></i><span class="sw-card"><i></i><i class="s"></i></span><em></em></span></span>
+      <span class="sw-name">${esc(p.name)}${p.id === DEFAULT_PALETTE ? ' <small>Default</small>' : ''}</span></button>`;
+  }).join('');
 }
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyTheme);
 
@@ -183,7 +200,7 @@ function go(screen) {
   if (screen === 'new') renderAll();
   if (screen === 'queue') renderQueue();
   if (screen === 'watchlist') renderWatchlist();
-  if (screen === 'library') renderLibrary();
+  if (screen === 'library') { leaveLibraryTitle(false); startLibraryVisit(); renderLibrary(); }
   updateDot();
   const heading = $('#view-' + screen + ' .page-head h1');
   if (heading) { heading.tabIndex = -1; requestAnimationFrame(() => heading.focus({ preventScroll: true })); }
@@ -1551,10 +1568,11 @@ async function startDownload() {
   if (!btn || btn.disabled) return;
   S.downloadActionPending = true; S.downloadActionMode = 'start'; renderReview();
   try {
-    let r, src = S.source;
+    let r, src = S.source, queuedWatchlistKeys = [];
     if (src === 'wit') {
       const c = witCheck();
       const selArr = Array.from(S.wit.sel || []).sort((a, b) => a - b);
+      queuedWatchlistKeys = selArr.map(String);
       if (!selArr.length) { toast('Please select at least one episode to download.', 'err'); return; }
       const o = { url: c.url, mode: 'range', start: selArr[0], end: selArr[selArr.length - 1], episodes: selArr,
         quality: S.st.quality || 'FHD', allow_lower: S.st.allow_lower, servers: S.st.server_checks,
@@ -1590,10 +1608,11 @@ async function addToQueue() {
   if (!rd.ok) { toast(rd.text.replace(/<[^>]+>/g, ''), 'err'); return; }
   S.downloadActionPending = true; S.downloadActionMode = 'queue'; renderReview();
   try {
-    let r, src = S.source;
+    let r, src = S.source, queuedWatchlistKeys = [];
     if (src === 'wit') {
       const c = witCheck();
       const selArr = Array.from(S.wit.sel || []).sort((a, b) => a - b);
+      queuedWatchlistKeys = selArr.map(String);
       if (!selArr.length) { toast('Please select at least one episode to queue.', 'err'); return; }
       const o = { url: c.url, slug: (S.wit.anime && S.wit.anime.slug) || c.slug, mode: 'range',
         start: selArr[0], end: selArr[selArr.length - 1], episodes: selArr, quality: S.st.quality || 'FHD',
@@ -1610,6 +1629,17 @@ async function addToQueue() {
       r = await call('queue_add_idx', o);
     }
     if (!r || !r.ok) { toast((r && r.error) || 'Could not add to queue.', 'err'); return; }
+    const watchTarget = S.watchlistDownloadTarget;
+    const currentTitle = src === 'wit' ? witTitle() : (S.idx.show && S.idx.show.show) || '';
+    const normTitle = value => String(value || '').normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '');
+    if (watchTarget && watchTarget.source === src && queuedWatchlistKeys.length &&
+        normTitle(watchTarget.title) && normTitle(watchTarget.title) === normTitle(currentTitle)) {
+      const ack = await call('watchlist_clear_new', watchTarget.id, queuedWatchlistKeys);
+      if (ack && ack.ok) {
+        if (!ack.has_new) S.watchlistDownloadTarget = null;
+        await renderWatchlist();
+      }
+    }
     toast('Added to download queue!', 'ok', 3500);
     const q = await call('queue_list');
     if (q && q.ok) S.queue = q.items || [];
@@ -1759,63 +1789,331 @@ async function renderQueue() {
   }
 }
 
+// ---------------------------------------------------------------------------------------- shared helpers
+// ---- Watchlist / History helpers (hw = history & watchlist)
+const hwCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+function hwRanges(nums) {
+  const out = [];
+  [...new Set(nums)].sort((a, b) => a - b).forEach(n => { const l = out[out.length - 1]; if (l && n === l[1] + 1) l[1] = n; else out.push([n, n]); });
+  return out;
+}
+const hwRangeText = ([a, b]) => a === b ? `Episode ${a}` : `Episodes ${a}–${b}`;
+const srcName = s => s === 'wit' ? 'WitAnime' : '111477';
+function relTimeParts(sec) {
+  if (!sec) return null;
+  const ms = Number(sec) * 1000, diff = ms - Date.now(), abs = Math.abs(diff);
+  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+  let text;
+  if (abs < 60e3) text = 'just now';
+  else if (abs < 36e5) text = rtf.format(Math.round(diff / 6e4), 'minute');
+  else if (abs < 864e5) text = rtf.format(Math.round(diff / 36e5), 'hour');
+  else if (abs < 30 * 864e5) text = rtf.format(Math.round(diff / 864e5), 'day');
+  else text = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' }).format(ms);
+  return { text, full: new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(ms) };
+}
+// Jump to the Download screen with a show already searched, on the right source.
+function findOnDownload(source, query) {
+  if (source === 'wit' || source === 'idx') setSource(source);
+  const q = $('#mainQuery'); if (q) q.value = query || '';
+  go('new'); runMainSearch();
+}
+
 // ---------------------------------------------------------------------------------------- WATCHLIST SCREEN
-async function renderWatchlist() {
-  const box = $('#watchlistPage');
-  const r = await call('watchlist_list');
-  if (r.ok) S.watchlist = r.items || [];
-  updateDot();
-  const items = S.watchlist || [];
-
-  let content = '';
-  if (!items.length) {
-    content = `<div class="panel empty"><div class="ico">${icon('bookmark', 'lg')}</div><h3>Your Watchlist is Empty</h3><p>Subscribe to ongoing anime or TV series in Discover to automatically check for new episodes.</p><div style="margin-top:14px"><button class="btn primary" data-act="nav" data-to="new">${icon('search', 'sm')}Find Shows</button></div></div>`;
-  } else {
-    content = `<div class="cards-grid">${items.map(item => {
-      const hasNew = !!item.has_new;
-      return `
-        <div class="media-card">
-          <div class="poster">
-            <span class="ph">${icon(item.source === 'wit' ? 'play' : 'tv', 'xl')}</span>
-            ${item.poster_url ? `<img data-remote="${esc(item.poster_url)}" data-kind="${String(item.poster_url).includes('image.tmdb.org') ? 'tmdb' : 'wit'}" alt="Poster for ${esc(item.title)}">` : ''}
-            <span class="badge ${item.source}">${esc(item.source === 'wit' ? 'WitAnime' : '111477')}</span>
-            ${hasNew ? `<span class="pill ok" style="position:absolute;top:8px;right:8px;font-size:10px;font-weight:700">NEW</span>` : ''}
-          </div>
-          <div class="content">
-            <div class="title" title="${esc(item.title)}">${esc(item.title)}</div>
-            <div class="muted small">${item.latest_episode ? `Latest: Episode ${item.latest_episode}` : 'Checking episodes...'}</div>
-            <div class="muted small">Last checked: ${esc(item.last_checked ? new Date(item.last_checked * 1000).toLocaleDateString() : 'Never')}</div>
-            <div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between">
-              <label class="watchlist-auto-label"><span class="small muted">Auto-Queue</span><span class="switch sm"><input type="checkbox" data-act-change="wlautoqueue" data-id="${item.id}" aria-label="Automatically queue new episodes of ${esc(item.title)}" ${item.auto_queue ? 'checked' : ''}><span class="track"></span></span></label>
-            </div>
-            <div style="margin-top:12px;display:flex;gap:6px">
-              <button class="btn sm" style="flex:1" data-act="wlcheck" data-id="${item.id}">${icon('rotate', 'sm')}Check</button>
-              <button class="btn sm icon ghost danger" data-act="wlremove" data-id="${item.id}" aria-label="Remove ${esc(item.title)} from Watchlist" title="Remove from Watchlist">${icon('x', 'sm')}</button>
-            </div>
-          </div>
-        </div>
-      `;
-    }).join('')}</div>`;
-  }
-
-  box.innerHTML = `
-    <header class="page-head">
-      <div style="display:flex;align-items:center;justify-content:space-between">
-        <div>
-          <h1>Watchlist &amp; Subscriptions</h1>
-          <p class="muted">Track ongoing shows and detect new releases safely with cooldown awareness.</p>
-        </div>
-        <div style="display:flex;gap:8px">
-          <button class="btn primary sm" data-act="wlcheckall">${icon('rotate', 'sm')}Check All</button>
+function wlSorted(items) {
+  return [...items].sort((a, b) => (b.has_new ? 1 : 0) - (a.has_new ? 1 : 0) || hwCollator.compare(a.title || '', b.title || ''));
+}
+function wlCardHtml(item) {
+  const hasNew = !!item.has_new, checked = relTimeParts(item.last_checked);
+  const poster = item.poster_url ? `<img data-remote="${esc(item.poster_url)}" data-kind="${String(item.poster_url).includes('image.tmdb.org') ? 'tmdb' : 'wit'}" alt="">` : '';
+  return `
+    <article class="media-card wl-card${hasNew ? ' has-new' : ''}" data-id="${esc(item.id)}">
+      <div class="poster"><span class="ph">${icon(item.source === 'wit' ? 'play' : 'tv', 'xl')}</span>${poster}<span class="badge">${esc(srcName(item.source))}</span></div>
+      <div class="content">
+        <div class="title" title="${esc(item.title)}">${esc(item.title)}</div>
+        ${hasNew ? `<span class="pill ok wl-new">${icon('circle-check', 'sm')}New episodes</span>` : ''}
+        <div class="muted small">${item.latest_episode ? `Latest known: Episode ${esc(item.latest_episode)}` : 'No episodes found yet'}</div>
+        <div class="muted small" ${checked ? `title="${esc(checked.full)}"` : ''}>${checked ? `Checked ${esc(checked.text)}` : 'Not checked yet'}</div>
+        <label class="watchlist-auto-label"><span class="small">Auto-Queue<span class="muted"> new episodes</span></span><span class="switch sm"><input type="checkbox" data-act-change="wlautoqueue" data-id="${esc(item.id)}" data-key="auto-${esc(item.id)}" aria-label="Automatically queue new episodes of ${esc(item.title)}" ${item.auto_queue ? 'checked' : ''}><span class="track"></span></span></label>
+        <div class="wl-actions">
+          <button class="btn sm wl-get${hasNew ? ' primary' : ''}" type="button" data-act="wldownload" data-id="${esc(item.id)}" data-key="get-${esc(item.id)}" aria-label="${hasNew ? 'Get new episodes of' : 'Open on Download screen:'} ${esc(item.title)}">${icon(hasNew ? 'download' : 'search', 'sm')}${hasNew ? 'Get New Episodes' : 'Open to Download'}</button>
+          <button class="btn sm" type="button" data-act="wlcheck" data-id="${esc(item.id)}" data-key="check-${esc(item.id)}" aria-label="Check ${esc(item.title)} for new episodes">${icon('rotate', 'sm')}Check Now</button>
+          <button class="btn sm icon ghost danger" type="button" data-act="wlremove" data-id="${esc(item.id)}" data-key="remove-${esc(item.id)}" aria-label="Remove ${esc(item.title)} from Watchlist" title="Remove from Watchlist">${icon('x', 'sm')}</button>
         </div>
       </div>
+    </article>`;
+}
+function wlPaint() {
+  const box = $('#watchlistPage'); if (!box) return;
+  const scroller = box.closest('.scroll'), top = scroller ? scroller.scrollTop : 0;
+  const f = document.activeElement, keep = f && box.contains(f) && f.dataset && f.dataset.key ? f.dataset.key : null;
+  const all = S.watchlist || [], newCount = all.filter(x => x.has_new).length;
+  if (S.watchlistFilter === 'new' && !newCount) S.watchlistFilter = 'all';
+  const items = wlSorted(S.watchlistFilter === 'new' ? all.filter(x => x.has_new) : all);
+  const status = all.length ? `${plural(all.length, 'show')} · ${newCount ? `${newCount} with new episodes` : 'no new episodes'}${S.watchlistNote ? ` · ${S.watchlistNote}` : ''}` : '';
+  const timing = S.watchlistTiming;
+  const autoCheckNote = timing && timing.background_checking
+    ? `Background checks run every ${Math.max(1, Math.round((Number(timing.check_interval_sec) || 1800) / 60))} minutes for shows with Auto-Check enabled.`
+    : 'Background checks are currently paused.';
+  let content;
+  if (!all.length) {
+    content = `<div class="panel empty"><div class="ico">${icon('bookmark', 'lg')}</div><h3>You’re not following any shows yet</h3><p>Open a show on the Download screen and choose Watchlist. Then you can check it for new episodes here.</p><div class="hw-empty-actions"><button class="btn primary" type="button" data-act="nav" data-to="new">${icon('search', 'sm')}Find a Show</button></div></div>`;
+  } else {
+    content = `<div class="cards-grid hw-grid">${items.map(wlCardHtml).join('')}</div>`;
+  }
+  box.innerHTML = `
+    <header class="page-head">
+      <div class="hw-head-row">
+        <div>
+          <h1 tabindex="-1">Watchlist</h1>
+          <p class="muted">Shows you follow. Check for new episodes, or turn on Auto-Queue to add them to your download queue automatically. ${esc(autoCheckNote)}</p>
+        </div>
+        ${all.length ? `<button class="btn primary sm" type="button" data-act="wlcheckall" data-key="checkall">${icon('rotate', 'sm')}Check All</button>` : ''}
+      </div>
+      ${all.length ? `<div class="hw-toolbar"><div class="pills-row" role="group" aria-label="Filter watchlist">
+        <button type="button" class="pill-btn${S.watchlistFilter === 'all' ? ' active' : ''}" data-act="wlfilter" data-f="all" data-key="f-all" aria-pressed="${S.watchlistFilter === 'all'}">All <span class="n">${all.length}</span></button>
+        ${newCount ? `<button type="button" class="pill-btn${S.watchlistFilter === 'new' ? ' active' : ''}" data-act="wlfilter" data-f="new" data-key="f-new" aria-pressed="${S.watchlistFilter === 'new'}">New Episodes <span class="n">${newCount}</span></button>` : ''}
+      </div></div>` : ''}
+      <div class="small muted hw-status" role="status" aria-live="polite" aria-atomic="true">${esc(status)}</div>
     </header>
-    ${content}
-  `;
+    ${S.watchlistError ? `<div class="banner warn" role="alert"><div class="b-txt"><b>Couldn’t refresh your watchlist</b><div class="b-body">${esc(S.watchlistError)} You’re seeing the last list that loaded.</div></div><button class="btn sm" type="button" data-act="wlretry">Try Again</button></div>` : ''}
+    ${content}`;
+  if (scroller) scroller.scrollTop = top;
+  if (keep) { const el = box.querySelector(`[data-key="${CSS.escape(keep)}"]`); if (el) el.focus({ preventScroll: true }); }
   loadPosters();
+}
+async function renderWatchlist() {
+  const box = $('#watchlistPage'); if (!box) return;
+  if (!S.watchlistLoaded) box.innerHTML = `<header class="page-head"><h1>Watchlist</h1></header><div class="panel loading"><span class="spinner"></span><span class="muted small">Loading your watchlist…</span></div>`;
+  const r = await call('watchlist_list');
+  if (r && r.ok) { S.watchlist = r.items || []; S.watchlistTiming = { background_checking: !!r.background_checking, check_interval_sec: Number(r.check_interval_sec) || 1800 }; S.watchlistError = ''; S.watchlistLoaded = true; }
+  else if (S.watchlistLoaded) S.watchlistError = (r && r.error) || 'The request failed.';
+  else {
+    box.innerHTML = `<header class="page-head"><h1>Watchlist</h1></header><div class="panel empty" role="alert"><div class="ico">${icon('alert', 'lg')}</div><h3>Could not load your watchlist</h3><p>${esc((r && r.error) || 'The request failed. Your saved shows have not been changed.')}</p><div class="hw-empty-actions"><button class="btn" type="button" data-act="wlretry">Try Again</button></div></div>`;
+    return;
+  }
+  updateDot();
+  wlPaint();
 }
 
 // ---------------------------------------------------------------------------------------- MEDIA LIBRARY
+// Vocabulary deliberately matches the Download screen so the two never contradict each other:
+//   "on disk"            a video file for this episode exists in the title's folder
+//   "downloaded earlier" no file now, but the episode is in Download History (the Download screen calls this "in history")
+//   "not downloaded"     no file and no history record
+//   "not on disk"        no file, and the history could not be used to tell which of the two above applies
+// The scanner's own `missing_count` is still the source of truth for "is there a gap"; the UI only explains it.
+const LIB_CATEGORY_LABELS = { anime: 'Anime', tv: 'TV', movie: 'Movie', movies: 'Movie' };
+const libCategoryLabel = c => LIB_CATEGORY_LABELS[String(c || '').toLowerCase()] || (c ? prettySlug(c) : 'Media');
+const libIsMovie = item => /^movies?$/i.test(String((item && item.category) || ''));
+const libItemById = id => (S.library || []).find(x => String(x.id) === String(id));
+const libCleanTitle = t => String(t || '').replace(/\[[^\]]*\]/g, ' ').replace(/\(\s*(?:19|20)\d{2}\s*\)/g, ' ').replace(/\s+/g, ' ').trim();
+const libInsightKey = item => `${item.id}:${item.episode_count}:${item.missing_count}`;
+const libGapCount = item => Number(item.missing_count) || 0;
+const libBySE = (a, b) => a.season - b.season || a.episode - b.episode;
+
+// A cached analysis is only used when it agrees with the scanner about whether a title has gaps at all.
+function libInsightFor(item) {
+  const ins = S.libraryInsights.get(libInsightKey(item));
+  return ins && (ins.gaps.length > 0) === (libGapCount(item) > 0) ? ins : null;
+}
+function libStoreInsight(item, ins) {
+  if ((ins.gaps.length > 0) === (libGapCount(item) > 0)) { ins.visit = S.libraryVisit; S.libraryInsights.set(libInsightKey(item), ins); }
+  else S.libraryInsightFailed.add(libInsightKey(item)); // disagrees with the scanner: fall back to the scanner's own number
+}
+// Entering the Library again keeps what was already worked out (shown instantly) but re-checks it against fresh history.
+function startLibraryVisit() {
+  ++S.libraryVisit; S.libraryHistory = null; S.libraryInsightFailed = new Set();
+  ++S.libraryEnrichRun; ++S.libraryPosterRun;
+}
+function resetLibraryCaches() {
+  S.libraryInsights = new Map();
+  S.libraryInsightFailed = new Set();
+  S.libraryHistory = null;
+  ++S.libraryEnrichRun;
+  ++S.libraryPosterRun;
+}
+
+// ---- download history (read-only), used to explain gaps and to find posters -------------------------------------
+function loadLibraryHistory() {
+  if (!S.libraryHistory) {
+    S.libraryHistory = call('download_history_all', 2000)
+      .then(r => (r && r.ok ? buildHistoryGroups(r.items || []) : null))
+      .catch(() => null);
+  }
+  return S.libraryHistory;
+}
+function libHistoryMatch(item, groups) {
+  if (!groups || !groups.length) return null;
+  const wanted = libCleanTitle(item.title);
+  let best = null, bestScore = 0;
+  for (const g of groups) {
+    if (libIsMovie(item) !== (g.media_type === 'movie')) continue;
+    const score = titleSimilarity(g.title, wanted);
+    if (score > bestScore || (score === bestScore && best && g.episodeCount > best.episodeCount)) { best = g; bestScore = score; }
+  }
+  return bestScore >= 0.9 ? best : null; // strict on purpose: a wrong match would mislabel real gaps
+}
+function libHistoryHas(group, season, episode) {
+  const bySeason = group.episodeBySeason;
+  if (group.source === 'wit') { for (const eps of bySeason.values()) if (eps.has(episode)) return true; return false; } // WitAnime numbers are absolute
+  return !!(bySeason.get(season) && bySeason.get(season).has(episode));
+}
+function libAnalyze(item, episodes, groups) {
+  const rows = (episodes || []).map(e => ({
+    season: Number(e.season_number) || 0, episode: Number(e.episode_number) || 0,
+    missing: !!e.is_missing, downloadState: e.download_state || '', name: e.file_name || '', path: e.file_path || '',
+  }));
+  const have = rows.filter(r => !r.missing).sort(libBySE);
+  const gaps = rows.filter(r => r.missing).sort(libBySE);
+  const match = libHistoryMatch(item, groups);
+  const earlier = [], fresh = [], unknown = [];
+  for (const g of gaps) {
+    if (g.downloadState === 'downloaded_before') earlier.push(g);
+    else if (g.downloadState === 'not_downloaded') fresh.push(g);
+    else (!match ? unknown : libHistoryHas(match, g.season, g.episode) ? earlier : fresh).push(g);
+  }
+  return { have, gaps, earlier, fresh, unknown, matched: !!match };
+}
+function libRangeText(rows, multiSeason) {
+  const bySeason = new Map();
+  rows.forEach(r => { if (!bySeason.has(r.season)) bySeason.set(r.season, []); bySeason.get(r.season).push(r.episode); });
+  return [...bySeason.entries()].sort((a, b) => a[0] - b[0])
+    .map(([s, eps]) => `${multiSeason ? (s === 0 ? 'Specials ' : `S${pad2(s)} `) : ''}${compressHistoryEpisodes(eps)}`).join(' · ');
+}
+
+// ---- what each card says --------------------------------------------------------------------------------------
+const LIB_TIPS = {
+  fresh: 'No file here and no record in your download history.',
+  earlier: 'Recorded in your download history, but no longer saved on this computer.',
+  unknown: 'No file found. These could not be checked against your download history.',
+};
+const libChip = (cls, ic, text, tip) => `<span class="pill ${cls}"${tip ? ` title="${esc(tip)}"` : ''}>${icon(ic, 'sm')}${esc(text)}</span>`;
+function libChipsHtml(ins) {
+  if (!ins.gaps.length) return libChip('ok', 'circle-check', 'No gaps');
+  return [
+    ins.fresh.length ? libChip('warn', 'alert', `${ins.fresh.length} not downloaded`, LIB_TIPS.fresh) : '',
+    ins.earlier.length ? libChip('', 'clock', `${ins.earlier.length} downloaded earlier`, LIB_TIPS.earlier) : '',
+    ins.unknown.length ? libChip('', 'circle', `${ins.unknown.length} not on disk`, LIB_TIPS.unknown) : '',
+  ].join('');
+}
+function libStatusHtml(item) {
+  if (libIsMovie(item)) return '';
+  const ins = libInsightFor(item);
+  const chip = libChip;
+  if (ins) return libChipsHtml(ins);
+  const raw = libGapCount(item);
+  return raw > 0 ? chip('', 'circle', `${raw} not on disk`, LIB_TIPS.unknown) : chip('ok', 'circle-check', 'No gaps');
+}
+function libMetaHtml(item) {
+  if (libIsMovie(item)) return 'Movie';
+  const ins = libInsightFor(item);
+  if (!ins && libGapCount(item) > 0 && !S.libraryInsightFailed.has(libInsightKey(item))) return 'Checking episodes…';
+  const episodes = plural(ins ? ins.have.length : Number(item.episode_count) || 0, 'episode');
+  const seasons = Number(item.season_count) || 1;
+  return seasons > 1 ? `${episodes} · ${plural(seasons, 'season')}` : episodes;
+}
+function libNeedsAttention(item) {
+  if (libIsMovie(item)) return false;
+  const ins = libInsightFor(item);
+  if (ins) return ins.fresh.length > 0 || ins.unknown.length > 0;
+  return libGapCount(item) > 0;
+}
+function libVisibleItems() {
+  return S.libraryMissingOnly ? (S.library || []).filter(libNeedsAttention) : (S.library || []);
+}
+function refreshLibraryCard(item) {
+  const card = $(`#libResults [data-lib-card="${CSS.escape(String(item.id))}"]`);
+  if (!card) return;
+  const meta = $('.lib-meta', card), status = $('.lib-status', card);
+  if (meta) meta.textContent = libMetaHtml(item);
+  if (status) status.innerHTML = libStatusHtml(item);
+}
+
+// ---- background: classify gaps for titles that have them -------------------------------------------------------
+async function enrichLibraryInsights(items) {
+  const run = ++S.libraryEnrichRun;
+  const todo = items.filter(x => { if (libIsMovie(x) || libGapCount(x) <= 0 || S.libraryInsightFailed.has(libInsightKey(x))) return false; const have = S.libraryInsights.get(libInsightKey(x)); return !have || have.visit !== S.libraryVisit; });
+  if (!todo.length) return;
+  const groups = await loadLibraryHistory();
+  let next = 0;
+  const worker = async () => {
+    while (next < todo.length && run === S.libraryEnrichRun) {
+      const item = todo[next++], key = libInsightKey(item);
+      const r = await call('library_episodes', item.id);
+      if (r && r.ok === true) libStoreInsight(item, libAnalyze(item, r.episodes, groups));
+      else if (!S.libraryInsights.has(key)) S.libraryInsightFailed.add(key); // keep a stale answer rather than discard it
+      refreshLibraryCard(item); // updates in place: no re-render, no lost focus
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  // With "only titles with gaps" on, titles whose gaps turned out to be in history now drop out of the list.
+  if (run === S.libraryEnrichRun && S.libraryMissingOnly && S.screen === 'library') {
+    renderLibraryCards(libVisibleItems());
+    updateLibraryCount();
+  }
+}
+
+// ---- posters ---------------------------------------------------------------------------------------------------
+// Poster priority: the persisted Library poster, then Download History, then TMDB title search.
+// Newly resolved posters are stored in both the Library database and the local UI cache.
+const LIB_POSTER_STORE = 'witanime.library.posters.v1';
+const libPosterKey = item => `${libIsMovie(item) ? 'm' : 's'}|${normalizeRecommendationTitle(libCleanTitle(item.title))}`;
+function libPosters() {
+  if (!S.libraryPosters) {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(LIB_POSTER_STORE) || '{}') || {}; } catch { /* storage unavailable: session-only */ }
+    S.libraryPosters = new Map(Object.entries(saved));
+  }
+  return S.libraryPosters;
+}
+const saveLibraryPosters = debounce(() => {
+  try { localStorage.setItem(LIB_POSTER_STORE, JSON.stringify(Object.fromEntries([...libPosters()].slice(-400)))); } catch { /* best effort */ }
+}, 800);
+const libPosterUrl = item => item.poster_url || libPosters().get(libPosterKey(item)) || '';
+const libPosterImg = url => `<img data-remote="${esc(url)}" data-kind="${String(url).includes('image.tmdb.org') ? 'tmdb' : 'wit'}" alt="" width="200" height="300">`;
+function paintLibraryPoster(item) {
+  const url = libPosterUrl(item);
+  if (!url) return;
+  const id = CSS.escape(String(item.id));
+  $$(`#libResults [data-lib-poster="${id}"], #libTitlePage [data-lib-poster="${id}"]`).forEach(box => {
+    if (!$('img', box)) $('.ph', box).insertAdjacentHTML('afterend', libPosterImg(url));
+  });
+  loadPosters();
+}
+async function resolveLibraryPosters(items) {
+  const run = ++S.libraryPosterRun;
+  const todo = items.filter(x => !libPosterUrl(x) && !S.libraryPosterMiss.has(libPosterKey(x)));
+  if (!todo.length) return;
+  const groups = await loadLibraryHistory();
+  if (run !== S.libraryPosterRun) return;
+  const keep = (item, url) => {
+    libPosters().set(libPosterKey(item), url); saveLibraryPosters(); paintLibraryPoster(item);
+    if (!String(item.id).startsWith('history:')) call('library_set_poster', item.id, url);
+  };
+  for (const item of todo) {
+    const g = libHistoryMatch(item, groups);
+    if (g && g.poster_url) keep(item, g.poster_url);
+  }
+  const rest = Date.now() < S.libraryPosterBackoff ? [] : todo.filter(x => !libPosterUrl(x)); // lookups failed recently: do not hammer them
+  let next = 0, failures = 0;
+  const worker = async () => {
+    while (next < rest.length && run === S.libraryPosterRun && failures < 3) {
+      const item = rest[next++], query = libCleanTitle(item.title);
+      const res = await call('tmdb_search', query);
+      if (!res || !res.ok) { failures++; continue; } // e.g. offline or no TMDB key: stop hammering after a few misses
+      failures = 0;
+      const kinds = libIsMovie(item) ? ['movie'] : String(item.category).toLowerCase() === 'anime' ? ['tv', 'movie'] : ['tv'];
+      const best = (res.results || []).filter(x => kinds.includes(x.media_type) && x.poster)
+        .map(x => ({ ...x, score: titleSimilarity(x.title, query), pref: x.media_type === kinds[0] ? 1 : 0 }))
+        .sort((a, b) => b.score - a.score || b.pref - a.pref || (b.popularity || 0) - (a.popularity || 0))[0];
+      if (best && best.score >= 0.78) keep(item, best.poster); else S.libraryPosterMiss.add(libPosterKey(item));
+    }
+  };
+  await Promise.all([worker(), worker()]);
+  if (failures >= 3) S.libraryPosterBackoff = Date.now() + 60000;
+}
+
+// ---- page shell ------------------------------------------------------------------------------------------------
 function ensureLibraryShell() {
   const box = $('#libraryPage');
   if (!box) return null;
@@ -1825,14 +2123,14 @@ function ensureLibraryShell() {
         <div class="lib-head-row">
           <div>
             <h1>Media Library</h1>
-            <p class="muted">Safe, read-only scanner detecting seasons, episode gaps, and completeness.</p>
+            <p class="muted">Shows and movies saved in your download folders. Scanning never changes or deletes your files.</p>
           </div>
           <button class="btn primary sm" id="libScanBtn" type="button" data-act="libscan">
             ${icon('rotate', 'sm')}Rescan Folders
           </button>
         </div>
-        <div class="lib-toolbar" style="margin-top:14px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-          <div class="pills-row" id="libPills" aria-label="Filter library by category">
+        <div class="lib-toolbar">
+          <div class="pills-row" id="libPills" role="group" aria-label="Filter library by category">
             <button type="button" class="pill-btn" data-act="libcat" data-cat="all" aria-pressed="false">All</button>
             <button type="button" class="pill-btn" data-act="libcat" data-cat="anime" aria-pressed="false">Anime</button>
             <button type="button" class="pill-btn" data-act="libcat" data-cat="tv" aria-pressed="false">TV</button>
@@ -1840,12 +2138,15 @@ function ensureLibraryShell() {
           </div>
           <form id="libSearchForm" class="lib-search-form" role="search">
             <label class="sr-only" for="libSearch">Filter media library by title</label>
-            <input class="input sm" type="search" id="libSearch" name="q" placeholder="Filter titles…" autocomplete="off" value="${esc(S.librarySearch || '')}">
+            <input class="input sm" type="search" id="libSearch" name="q" placeholder="Filter titles…" autocomplete="off" spellcheck="false" value="${esc(S.librarySearch || '')}">
             <button class="btn sm" type="button" id="libClearSearch" data-act="libclearsearch" aria-label="Clear library search" hidden>Clear</button>
           </form>
-          <label class="lib-missing-filter"><input type="checkbox" id="libMissingToggle" ${S.libraryMissingOnly ? 'checked' : ''}><span>Show only titles with missing episodes</span></label>
+          <label class="lib-toggle" title="Hide titles that have every episode, or only miss episodes you downloaded earlier">
+            <span>Only titles with gaps</span>
+            <span class="switch sm"><input type="checkbox" id="libMissingToggle" ${S.libraryMissingOnly ? 'checked' : ''}><span class="track"></span></span>
+          </label>
         </div>
-        <div id="libScanStatus" class="small muted" role="status" aria-live="polite" aria-atomic="true"></div>
+        <div id="libScanStatus" class="small muted lib-status-line" role="status" aria-live="polite" aria-atomic="true"></div>
       </header>
       <section id="libResults" aria-live="off" aria-busy="false"></section>
     `;
@@ -1859,8 +2160,13 @@ function updateLibraryToolbar() {
     scan.disabled = !!S.libraryScanning;
     scan.innerHTML = S.libraryScanning ? '<span class="spinner sm"></span>Scanning…' : `${icon('rotate', 'sm')}Rescan Folders`;
   }
+  const n = S.libraryScanProgress && Number(S.libraryScanProgress.scanned_files || 0);
+  const progress = S.libraryScanning ? `Scanning your download folders… ${n ? `${n.toLocaleString()} video files checked.` : 'Your existing library stays available meanwhile.'}` : '';
   const status = $('#libScanStatus');
-  if (status) { const n = S.libraryScanProgress && Number(S.libraryScanProgress.scanned_files || 0); status.textContent = S.libraryScanning ? `Scanning your download folders… ${n ? `${n.toLocaleString()} video files checked.` : 'Your existing library remains available.'}` : ''; }
+  if (status && S.libraryScanning) status.textContent = $('#libScanProgress') ? '' : progress; // the empty-state panel already shows progress
+  else if (status && /^Scanning/.test(status.textContent)) status.textContent = ''; // a finished scan must not leave stale text behind
+  const panelProgress = $('#libScanProgress');
+  if (panelProgress) panelProgress.textContent = n ? `${n.toLocaleString()} video files checked so far.` : 'This can take a moment for large folders.';
   $$('#libPills [data-cat]').forEach(btn => {
     const active = btn.dataset.cat === S.libraryCat;
     btn.classList.toggle('active', active);
@@ -1873,48 +2179,70 @@ function updateLibraryToolbar() {
   const missing = $('#libMissingToggle');
   if (missing) missing.checked = !!S.libraryMissingOnly;
 }
+function updateLibraryCount() {
+  const status = $('#libScanStatus');
+  if (!status || S.libraryScanning) return;
+  const shown = libVisibleItems().length, total = (S.library || []).length;
+  status.textContent = S.libraryMissingOnly && shown !== total ? `${shown} of ${plural(total, 'title')}` : plural(total, 'title');
+}
+
+// ---- cards -----------------------------------------------------------------------------------------------------
+const libLoadingPanel = (text, extra = '') => `<div class="panel loading lib-loading"><span class="spinner"></span><span class="muted small">${esc(text)}</span>${extra}</div>`;
+function libEmptyHtml() {
+  const all = S.library || [], q = (S.librarySearch || '').trim();
+  let ic = 'library', title, body, action = '';
+  if (S.libraryScanning && !all.length) {
+    return `<div class="panel empty" role="status"><div class="ico"><span class="spinner lg"></span></div><h3>Scanning your download folders…</h3><p id="libScanProgress">This can take a moment for large folders.</p></div>`;
+  }
+  if (!all.length && !q && S.libraryCat === 'all') {
+    if (S.libraryScanned) {
+      title = 'No videos found in your download folders';
+      body = 'If you have downloaded something, check that the download folders in Settings are the right ones, then scan again.';
+      action = `<button class="btn" type="button" data-act="nav" data-to="settings">${icon('settings', 'sm')}Check Download Folders</button> <button class="btn primary" type="button" data-act="libscan">${icon('rotate', 'sm')}Scan Again</button>`;
+    } else {
+      title = 'Your library is empty so far';
+      body = 'Scan your download folders to list the shows and movies saved there. Scanning only reads your files.';
+      action = `<button class="btn primary" type="button" data-act="libscan">${icon('rotate', 'sm')}Scan Library Folders</button>`;
+    }
+  } else if (S.libraryMissingOnly && all.length && !q && S.libraryCat === 'all') {
+    ic = 'circle-check';
+    title = 'No gaps to fill';
+    body = 'Every title either has all its episodes on disk or is only missing episodes you downloaded earlier.';
+    action = `<button class="btn" type="button" data-act="libclearfilters">Show All Titles</button>`;
+  } else {
+    ic = 'search';
+    title = q ? `No titles match “${q}”` : `No ${S.libraryCat === 'all' ? '' : libCategoryLabel(S.libraryCat) + ' '}titles to show`;
+    body = 'Try a different title, another category, or turn off “Only titles with gaps”.';
+    action = `<button class="btn" type="button" data-act="libclearfilters">Clear Filters</button>`;
+  }
+  return `<div class="panel empty"><div class="ico">${icon(ic, 'lg')}</div><h3>${esc(title)}</h3><p>${esc(body)}</p><div class="lib-empty-actions">${action}</div></div>`;
+}
+function libCardHtml(item, showBadge) {
+  const url = libPosterUrl(item);
+  const movie = libIsMovie(item);
+  return `
+    <article class="media-card library-media-card" data-lib-card="${esc(item.id)}">
+      <a class="lib-card-button" href="#library/${encodeURIComponent(item.id)}" data-act="libdetail" data-id="${esc(item.id)}">
+        <span class="poster" data-lib-poster="${esc(item.id)}">
+          <span class="ph" aria-hidden="true">${icon(movie ? 'film' : 'tv', 'xl')}</span>
+          ${url ? libPosterImg(url) : ''}
+          ${showBadge ? `<span class="badge">${esc(libCategoryLabel(item.category))}</span>` : ''}
+        </span>
+        <span class="content">
+          <span class="title" title="${esc(item.title)}">${esc(item.title)}</span>
+          <span class="muted small lib-meta">${esc(libMetaHtml(item))}</span>
+          <span class="lib-status">${libStatusHtml(item)}</span>
+        </span>
+      </a>
+    </article>`;
+}
 function renderLibraryCards(items) {
   const box = $('#libResults');
   if (!box) return;
-  if (!items.length) {
-    let title, body, action = '';
-    const allItems = S.library || [];
-    if (!allItems.length && !S.librarySearch && S.libraryCat === 'all') {
-      title = 'No media has been scanned yet';
-      body = 'Scan your download folders to index local series, movies, and episodes. This scanner only reads your files.';
-      action = `<button class="btn primary" type="button" data-act="libscan" ${S.libraryScanning ? 'disabled' : ''}>${icon('rotate', 'sm')}Scan Library Folders</button>`;
-    } else if (S.libraryMissingOnly && allItems.length && !items.length && !S.librarySearch && S.libraryCat === 'all') {
-      title = 'No titles have missing episodes';
-      body = 'Every scanned title is currently complete.';
-      action = `<button class="btn" type="button" data-act="libclearfilters">Clear filters</button>`;
-    } else {
-      title = 'No titles match this search';
-      body = 'Try a different title, category, or missing-episodes filter.';
-      action = `<button class="btn" type="button" data-act="libclearfilters">Clear filters</button>`;
-    }
-    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('library', 'lg')}</div><h3>${title}</h3><p>${body}</p><div style="margin-top:14px">${action}</div></div>`;
-    return;
-  }
-  box.innerHTML = `<div class="cards-grid">${items.map(item => {
-    const missing = item.missing_count || 0;
-    const label = `View episodes for ${item.title}`;
-    return `
-      <article class="media-card library-media-card">
-        <button class="lib-card-button" type="button" data-act="libdetail" data-id="${item.id}" aria-label="${esc(label)}">
-          <span class="poster">
-            <span class="ph">${icon(item.category === 'movie' ? 'film' : 'tv', 'xl')}</span>
-            <span class="badge">${esc(item.category || 'media')}</span>
-          </span>
-          <span class="content">
-            <span class="title" title="${esc(item.title)}">${esc(item.title)}</span>
-            <span class="muted small">${item.season_count || 1} seasons · ${item.episode_count || 0} episodes</span>
-            <span style="margin-top:8px">${missing > 0 ? `<span class="pill warn">${missing} Missing</span>` : `<span class="pill ok">Complete</span>`}</span>
-            <span class="muted small mono library-path">${esc(item.path)}</span>
-            <span class="library-card-action">View episodes ${icon('chevron-right', 'sm')}</span>
-          </span>
-        </button>
-      </article>`;
-  }).join('')}</div>`;
+  if (!items.length) { box.innerHTML = libEmptyHtml(); return; }
+  const showBadge = S.libraryCat === 'all'; // the badge repeats the active filter otherwise
+  box.innerHTML = `<div class="cards-grid lib-grid">${items.map(item => libCardHtml(item, showBadge)).join('')}</div>`;
+  loadPosters();
 }
 async function renderLibrary(requestId = null) {
   ensureLibraryShell();
@@ -1925,11 +2253,12 @@ async function renderLibrary(requestId = null) {
   const results = $('#libResults');
   if (!results) return;
   results.setAttribute('aria-busy', 'true');
+  if (!results.children.length) results.innerHTML = S.libraryScanning ? libEmptyHtml() : libLoadingPanel('Loading your library…');
   const r = await call('library_list', category, query.trim());
   if (token !== S.libraryRequestId) return;
   results.setAttribute('aria-busy', 'false');
   if (!r || r.ok !== true) {
-    results.innerHTML = `<div class="panel empty" role="alert"><div class="ico">${icon('alert', 'lg')}</div><h3>Could not load the library</h3><p>${esc((r && r.error) || 'The library request failed. Your scanned files have not been changed.')}</p><div style="margin-top:14px"><button class="btn" type="button" data-act="libretry">Try again</button></div></div>`;
+    results.innerHTML = `<div class="panel empty" role="alert"><div class="ico">${icon('alert', 'lg')}</div><h3>Could not load the library</h3><p>${esc((r && r.error) || 'The library request failed. Your files have not been changed.')}</p><div class="lib-empty-actions"><button class="btn" type="button" data-act="libretry">Try Again</button></div></div>`;
     return;
   }
   S.library = r.items || [];
@@ -1941,14 +2270,13 @@ async function renderLibrary(requestId = null) {
     await runLibraryScan(true);
     return;
   }
-  let filtered = S.library;
-  if (S.libraryMissingOnly) filtered = filtered.filter(x => (x.missing_count || 0) > 0);
-  renderLibraryCards(filtered);
+  renderLibraryCards(libVisibleItems());
   if (S.libraryScanError) {
-    results.insertAdjacentHTML('afterbegin', `<div class="banner warn library-scan-error" role="alert"><div class="b-txt"><b>Library scan failed</b><div class="b-body">${esc(S.libraryScanError)} Your existing library data has been kept.</div></div><button class="btn sm" type="button" data-act="libscan" ${S.libraryScanning ? 'disabled' : ''}>Retry scan</button></div>`);
+    results.insertAdjacentHTML('afterbegin', `<div class="banner warn library-scan-error" role="alert"><div class="b-txt"><b>Library scan failed</b><div class="b-body">${esc(S.libraryScanError)} Your existing library data has been kept.</div></div><button class="btn sm" type="button" data-act="libscan" ${S.libraryScanning ? 'disabled' : ''}>Retry Scan</button></div>`);
   }
-  const status = $('#libScanStatus');
-  if (status && !S.libraryScanning) status.textContent = `${plural(filtered.length, 'title')} shown`;
+  updateLibraryCount();
+  enrichLibraryInsights(S.library);
+  resolveLibraryPosters(S.library);
 }
 async function runLibraryScan(silent = false) {
   if (S.libraryScanning) return;
@@ -1958,7 +2286,10 @@ async function runLibraryScan(silent = false) {
   S.libraryScanProgress = null;
   updateLibraryToolbar();
   const results = $('#libResults');
-  if (results) results.setAttribute('aria-busy', 'true');
+  if (results) {
+    results.setAttribute('aria-busy', 'true');
+    if (!(S.library || []).length) { results.innerHTML = libEmptyHtml(); updateLibraryToolbar(); }
+  }
   if (!silent) toast('Scanning library folders…', 'info', 3000);
 
   try {
@@ -1982,6 +2313,7 @@ async function runLibraryScan(silent = false) {
         }
         const found = Number((status.result && status.result.found_items) || 0);
         S.libraryScanError = '';
+        S.libraryScanned = true;
         if (!silent) toast(`Library scan complete: ${found} ${found === 1 ? 'title' : 'titles'} found.`, 'ok');
         break;
       }
@@ -1993,35 +2325,235 @@ async function runLibraryScan(silent = false) {
   } finally {
     S.libraryScanning = false;
     S.libraryScanProgress = null;
+    resetLibraryCaches(); // files changed on disk: forget every cached gap analysis
     updateLibraryToolbar();
     await renderLibrary();
+    refreshOpenLibraryTitle();
   }
 }
 
 const debouncedLibrarySearch = debounce(token => renderLibrary(token), 280);
-async function showLibraryDetail(itemId) {
-  const trigger = document.activeElement;
-  const r = await call('library_episodes', itemId);
-  if (!r || r.ok !== true) { toast((r && r.error) || 'Could not load this title’s episodes.', 'err'); return; }
-  const item = S.library.find(x => x.id === +itemId);
-  $('#missingDlgTitle').textContent = item ? `${item.title} — Episodes` : 'Episodes & Gaps';
-  const eps = r.episodes || [];
-  let h = '';
-  if (!eps.length) {
-    h = '<p class="muted">No episode files found in this directory.</p>';
-  } else {
-    h = `<div class="mono small" style="max-height:260px;overflow-y:auto;line-height:1.8">` +
-      eps.map(e => `
-        <div style="display:flex;align-items:center;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border)">
-          <span>${icon(e.is_missing ? 'circle-x' : 'circle-check', 'sm')} S${pad2(e.season_number)}E${pad2(e.episode_number)}: ${esc(e.file_name || 'Missing Episode')}</span>
-          ${e.file_path ? `<button class="btn sm primary btn-play" data-act="playfile" data-path="${esc(e.file_path)}" style="padding:2px 8px;font-size:11px">${icon('play', 'sm')}Play</button>` : ''}
-        </div>
-      `).join('') +
-      `</div>`;
+
+// ---- title page ------------------------------------------------------------------------------------------------
+// Opening a title swaps the Library list for a page of its own inside the same view. The list stays mounted, so its
+// filters, search text and scroll position are exactly as they were when you come back. One history entry lets Back,
+// Alt+Left and the mouse Back button return to the list; the "Library" link on the page always works as well.
+let libTitleToken = 0, libNavSeq = 0; // libNavSeq changes whenever a title page opens or closes
+const libInTitle = () => S.libraryTitleId != null;
+const libSeasonLabel = n => (n === 0 ? 'Specials' : `Season ${n}`);
+
+function libShowPane(showTitle) {
+  const list = $('#libListScroll'), page = $('#libTitleScroll');
+  if (!list || !page) return;
+  if (showTitle) S.libraryListScroll = list.scrollTop; // read before the list is hidden
+  list.hidden = showTitle;
+  page.hidden = !showTitle;
+  if (showTitle) page.scrollTop = 0; else list.scrollTop = S.libraryListScroll || 0;
+}
+function libPushTitleEntry(id) {
+  try {
+    const url = `${location.pathname}${location.search}#library/${encodeURIComponent(id)}`;
+    const state = { libTitle: String(id) };
+    if (S.libraryTitlePushed) history.replaceState(state, '', url); else history.pushState(state, '', url); // never stack two title entries
+    S.libraryTitlePushed = true;
+  } catch { /* history is best effort; the Library link on the page still goes back */ }
+}
+function openLibraryTitle(itemId, fromHistory = false, fallbackItem = null) {
+  let item = fallbackItem || libItemById(itemId) || (S.activeLibraryItem && String(S.activeLibraryItem.id) === String(itemId) ? S.activeLibraryItem : null); // History may open a title not yet scanned into Library
+  if (!item) return;
+  const cached = libItemById(itemId);
+  if (fallbackItem && cached) { Object.assign(cached, fallbackItem); item = cached; }
+  S.activeLibraryItem = item;
+  S.libraryTitleId = item.id;
+  ++libNavSeq;
+  S.libraryTitleData = null;
+  S.libraryTitleView = { season: null, filter: 'all' };
+  if (!fromHistory) libPushTitleEntry(item.id);
+  $('#libTitlePage').innerHTML = libTitleShellHtml(item);
+  libShowPane(true);
+  libPaintTitleHead(item, null, null);
+  loadPosters();
+  const h1 = $('#ltTitle'); if (h1) h1.focus({ preventScroll: true }); // announces the new page and keeps keyboard users oriented
+  loadLibraryTitle(item);
+}
+// Back from the page. Goes through history when we added an entry, so the stack stays in step with what is on screen.
+function closeLibraryTitle() {
+  if (!libInTitle()) return;
+  if (S.libraryTitlePushed) {
+    const seq = libNavSeq;
+    history.back(); // popstate does the rest
+    setTimeout(() => { if (seq === libNavSeq && libInTitle() && S.screen === 'library') leaveLibraryTitle(true); }, 300); // history refused: still go back, but only if nothing else has happened since
+    return;
   }
-  $('#missingDlgList').innerHTML = h;
-  S.activeMissing = item;
-  showDialog($('#missingDlg'), trigger);
+  leaveLibraryTitle(true);
+}
+function leaveLibraryTitle(restoreFocus) {
+  if (!libInTitle()) return;
+  const id = S.libraryTitleId;
+  ++libTitleToken; ++libNavSeq; // drop any episode request still in flight
+  S.libraryTitleId = null; S.libraryTitleData = null;
+  libShowPane(false);
+  if (restoreFocus) {
+    const card = $(`#libResults .lib-card-button[data-id="${CSS.escape(String(id))}"]`);
+    if (card) card.focus(); // the card you came from, so Tab continues where you left off
+  }
+}
+window.addEventListener('popstate', e => {
+  const id = e.state && e.state.libTitle;
+  S.libraryTitlePushed = !!id; // the current history entry is a title entry or it is not
+  if (S.screen !== 'library') return;
+  if (id) { if (String(S.libraryTitleId) !== String(id)) openLibraryTitle(id, true); }
+  else leaveLibraryTitle(true);
+});
+
+function libTitleShellHtml(item) {
+  const movie = libIsMovie(item), url = libPosterUrl(item);
+  return `
+    <nav class="lt-crumbs" aria-label="Breadcrumb">
+      <ol>
+        <li><a class="lt-back" href="#library" data-act="libback">${icon('chevron-left', 'sm')}Library</a></li>
+        <li aria-current="page" title="${esc(item.title)}">${esc(item.title)}</li>
+      </ol>
+    </nav>
+    <header class="lt-hero">
+      <div class="lt-poster" data-lib-poster="${esc(item.id)}" aria-hidden="true">
+        <span class="ph">${icon(movie ? 'film' : 'tv', 'xl')}</span>${url ? libPosterImg(url) : ''}
+      </div>
+      <div class="lt-info">
+        <h1 id="ltTitle" tabindex="-1">${esc(item.title)}</h1>
+        <p class="lt-meta" id="ltMeta"></p>
+        <div class="lt-chips" id="ltChips"></div>
+        <div class="lt-actions" id="ltActions"></div>
+        ${item.path && !item.history_only ? `<dl class="lt-where"><dt>Location</dt><dd>${esc(item.path)}</dd></dl>` : ''}
+      </div>
+    </header>
+    <div id="ltBody" aria-busy="true"></div>`;
+}
+// Everything in the hero that depends on what was found on disk. `ins` is the gap analysis (series), `files` the movie files.
+function libPaintTitleHead(item, ins, files) {
+  const movie = libIsMovie(item);
+  const bits = [libCategoryLabel(item.category)];
+  if (movie) { if (files) bits.push(files.length ? `${plural(files.length, 'file')} on disk` : 'No file on disk'); }
+  else {
+    bits.push(plural(Number(item.season_count) || 1, 'season'));
+    if (ins) bits.push(`${plural(ins.have.length, 'episode')} on disk`);
+  }
+  $('#ltMeta').textContent = bits.join(' · ');
+  $('#ltChips').innerHTML = ins ? libChipsHtml(ins) : libStatusHtml(item);
+  const hasGaps = ins ? ins.gaps.length > 0 : libGapCount(item) > 0;
+  const first = movie && files && files[0];
+  $('#ltActions').innerHTML = [
+    first ? `<button class="btn primary" type="button" data-act="playfile" data-path="${esc(first.file_path)}" aria-label="Play ${esc(item.title)}">${icon('play', 'sm')}Play</button>` : '',
+    `<button class="btn${!first && hasGaps ? ' primary' : ''}" type="button" data-act="libsearchdl">${icon('search', 'sm')}Search in Download</button>`,
+    item.path && !item.history_only ? `<button class="btn" type="button" data-act="libopenfolder" aria-label="Open the folder for ${esc(item.title)}">${icon('folder-open', 'sm')}Open Folder</button>` : '',
+    item.history_source && item.history_show_id && !item.history_removed
+      ? `<button class="btn danger" type="button" data-act="libhistoryremove">${icon('trash-2', 'sm')}Remove from History</button>` : '',
+  ].join('');
+}
+
+const libTitleSkeletonHtml = () => `<div class="lt-section" aria-hidden="true"><div class="lt-skel"><div class="lt-skel-head"></div>${'<div class="lt-skel-row"></div>'.repeat(6)}</div></div><p class="sr-only" role="status">Loading episodes…</p>`;
+const libTitleErrorHtml = (item, r) => `<div class="lt-section"><div class="lib-error" role="alert">${icon('alert')}<div><b>Could not load this title’s episodes.</b><div class="muted small">${esc((r && r.error) || 'The request failed. Your files have not been changed.')}</div></div><button class="btn sm" type="button" data-act="libtitleretry">Try Again</button></div></div>`;
+
+async function loadLibraryTitle(item, soft = false) {
+  const token = ++libTitleToken;
+  const movie = libIsMovie(item);
+  const body = $('#ltBody');
+  if (!body) return;
+  if (!soft) { body.setAttribute('aria-busy', 'true'); body.innerHTML = libTitleSkeletonHtml(); }
+  const episodesRequest = item.history_only
+    ? call('library_history_episodes', item.history_source, item.history_show_id)
+    : call('library_episodes', item.id);
+  const [r, groups] = await Promise.all([episodesRequest, movie ? null : loadLibraryHistory()]);
+  if (token !== libTitleToken || !body.isConnected) return; // closed, or another title opened, while loading
+  body.setAttribute('aria-busy', 'false');
+  if (!r || r.ok !== true) { libPaintTitleHead(item, null, null); body.innerHTML = libTitleErrorHtml(item, r); return; }
+  if (movie) {
+    const files = (r.episodes || []).filter(e => !e.is_missing && e.file_path);
+    S.libraryTitleData = { files };
+    libPaintTitleHead(item, null, files);
+    body.innerHTML = libMovieBodyHtml(item, files);
+    return;
+  }
+  const ins = libAnalyze(item, r.episodes, groups);
+  libStoreInsight(item, ins); refreshLibraryCard(item); // the card behind this page learns what we just worked out
+  const kindOf = new Map();
+  ins.fresh.forEach(g => kindOf.set(g, 'fresh')); ins.earlier.forEach(g => kindOf.set(g, 'earlier')); ins.unknown.forEach(g => kindOf.set(g, 'unknown'));
+  const rows = [...ins.have.map(h => ({ ...h, kind: 'have' })), ...ins.gaps.map(g => ({ ...g, kind: kindOf.get(g) || 'unknown' }))].sort(libBySE);
+  const seasons = [...new Set(rows.map(x => x.season))].sort((a, b) => (a === 0) - (b === 0) || a - b); // Specials last
+  const v = S.libraryTitleView;
+  if (v.season == null || !seasons.includes(v.season)) v.season = seasons[0] ?? null;
+  S.libraryTitleData = { ins, rows, seasons, multi: seasons.length > 1 };
+  libPaintTitleHead(item, ins, null);
+  body.innerHTML = libTitleBodyHtml(item, S.libraryTitleData);
+  libRenderTitleList();
+}
+// After a rescan the files on disk may have changed: reload quietly, keeping the season and filter you picked.
+function refreshOpenLibraryTitle() {
+  if (!libInTitle()) return;
+  const fresh = libItemById(S.libraryTitleId);
+  if (fresh) S.activeLibraryItem = fresh;
+  loadLibraryTitle(S.activeLibraryItem, true);
+}
+
+function libMovieBodyHtml(item, files) {
+  if (!files.length) return `<section class="lt-section"><p class="muted lt-none">No video file is on disk for this movie right now. Use Search in Download to get it again.</p></section>`;
+  return `<section class="lt-section" aria-labelledby="ltEpHead"><div class="section-head"><h2 id="ltEpHead">Files</h2></div>
+    <ul class="lt-list" id="ltList" role="list">${files.map(f => `<li class="lt-ep"><span class="lt-ep-name" title="${esc(f.file_name || '')}">${esc(f.file_name || 'Movie file')}</span>
+      <button class="btn sm lib-play" type="button" data-act="playfile" data-path="${esc(f.file_path)}" aria-label="Play ${esc(f.file_name || item.title)}">${icon('play', 'sm')}Play</button></li>`).join('')}</ul></section>`;
+}
+function libTitleBodyHtml(item, d) {
+  const { ins, rows, seasons, multi } = d, v = S.libraryTitleView;
+  let h = '';
+  if (ins.gaps.length) {
+    const line = (cls, ic, label, list, tip) => list.length ? `
+      <li class="${cls}"><span class="lib-gap-ic">${icon(ic, 'sm')}</span><span><b>${label}</b> <span class="lib-gap-eps">${esc(libRangeText(list, multi))}</span><span class="small muted lib-gap-tip">${esc(tip)}</span></span></li>` : '';
+    h += `<section class="lib-gaps lt-gaps" aria-labelledby="ltGapsHead">
+      <h2 id="ltGapsHead">Not on disk <span class="muted">· ${ins.gaps.length}</span></h2>
+      <ul>${line('warn', 'alert', 'Not downloaded', ins.fresh, LIB_TIPS.fresh)}${line('', 'clock', 'Downloaded earlier', ins.earlier, LIB_TIPS.earlier)}${line('', 'circle', 'No file found', ins.unknown, 'Couldn’t check these against your download history, so they may have been downloaded earlier.')}</ul>
+    </section>`;
+  }
+  if (!rows.length) return h + '<section class="lt-section"><p class="muted lt-none">No episode files are on disk for this title right now.</p></section>';
+
+  const gapSeasons = new Set(rows.filter(r => r.kind !== 'have').map(r => r.season));
+  let seasonCtl = '';
+  if (multi) {
+    const label = n => `${libSeasonLabel(n)}${gapSeasons.has(n) ? '<i class="lt-gapdot" title="Has episodes not on disk"></i>' : ''}`;
+    const aria = n => `${libSeasonLabel(n)}${gapSeasons.has(n) ? ', has episodes not on disk' : ''}`;
+    seasonCtl = seasons.length <= 6
+      ? `<div class="seg" id="ltSeasonGroup" role="radiogroup" aria-label="Season">${seasons.map(n => `<button type="button" role="radio" tabindex="${n === v.season ? 0 : -1}" aria-checked="${n === v.season}" aria-label="${esc(aria(n))}" data-act="libseason" data-v="${n}">${label(n)}</button>`).join('')}</div>`
+      : `<select class="select" id="ltSeasonSelect" aria-label="Season">${seasons.map(n => `<option value="${n}" ${n === v.season ? 'selected' : ''}>${libSeasonLabel(n)}${gapSeasons.has(n) ? ' (has gaps)' : ''}</option>`).join('')}</select>`;
+  }
+  const filters = [['all', 'All'], ['have', 'On disk'], ['gaps', 'Not on disk']];
+  const filterCtl = ins.gaps.length
+    ? `<div class="seg lt-filter" id="ltFilterGroup" role="radiogroup" aria-label="Show episodes">${filters.map(([k, l]) => `<button type="button" role="radio" tabindex="${k === v.filter ? 0 : -1}" aria-checked="${k === v.filter}" data-act="libfilter" data-v="${k}">${l}</button>`).join('')}</div>` : '';
+  return h + `<section class="lt-section" aria-labelledby="ltEpHead">
+    <div class="section-head"><h2 id="ltEpHead">Episodes</h2><div class="count-badge" id="ltCount" role="status" aria-atomic="true"></div></div>
+    ${seasonCtl || filterCtl ? `<div class="lt-controls">${seasonCtl}${filterCtl}</div>` : ''}
+    <ul class="lt-list" id="ltList" role="list"></ul>
+  </section>`;
+}
+function libTitleRowHtml(r, multi) {
+  const no = `<span class="lt-ep-no">E${pad2(r.episode)}</span>`;
+  if (r.kind === 'have') {
+    return `<li class="lt-ep">${no}<span class="lt-ep-name" title="${esc(r.name)}">${esc(r.name || 'Episode file')}</span>${r.path ? `<button class="btn sm lib-play" type="button" data-act="playfile" data-path="${esc(r.path)}" aria-label="Play ${multi ? `${libSeasonLabel(r.season).toLowerCase()} ` : ''}episode ${r.episode}">${icon('play', 'sm')}Play</button>` : ''}</li>`;
+  }
+  const [cls, ic, text, tip] = { fresh: ['warn', 'alert', 'Not downloaded', LIB_TIPS.fresh], earlier: ['', 'clock', 'Downloaded earlier', LIB_TIPS.earlier], unknown: ['', 'circle', 'No file found', LIB_TIPS.unknown] }[r.kind];
+  return `<li class="lt-ep gap">${no}<span class="lt-ep-name"><span class="pill ${cls}" title="${esc(tip)}">${icon(ic, 'sm')}${text}</span></span></li>`;
+}
+// Re-draws only the rows and the count, so the season and filter controls keep keyboard focus.
+function libRenderTitleList() {
+  const d = S.libraryTitleData, list = $('#ltList'), count = $('#ltCount');
+  if (!d || !d.rows || !list) return;
+  const v = S.libraryTitleView;
+  const inSeason = d.rows.filter(r => v.season == null || r.season === v.season);
+  const have = inSeason.filter(r => r.kind === 'have').length, gaps = inSeason.length - have;
+  const shown = inSeason.filter(r => v.filter === 'all' || (v.filter === 'have') === (r.kind === 'have'));
+  if (count) count.textContent = `${have} on disk${gaps ? ` · ${gaps} not on disk` : ''}`;
+  list.innerHTML = shown.length ? shown.map(r => libTitleRowHtml(r, d.multi)).join('')
+    : `<li class="lt-empty">${v.filter === 'gaps' ? 'Every episode in this season is on disk.' : 'No episodes from this season are on disk.'}</li>`;
+}
+function libSetSeg(group, value) {
+  $$('[role=radio]', group).forEach(b => { const on = b.dataset.v === String(value); b.setAttribute('aria-checked', String(on)); b.tabIndex = on ? 0 : -1; });
 }
 // ---------------------------------------------------------------------------------------- downloads screen
 const STATUS_PILL = { running: ['Downloading', 'accent'], completed: ['Completed', 'ok'], needs_attention: ['Needs attention', 'warn'], failed: ['Failed', 'err'], stopped: ['Stopped', ''] };
@@ -2113,62 +2645,114 @@ function historyEpisodesHtml(group) {
     return `<div class="history-episode-line">${label}${esc(compressHistoryEpisodes(eps))}</div>`;
   }).join('');
 }
+function histLatest(g) {
+  if (g.media_type === 'movie' || !g.episodeBySeason.size) return '';
+  const seasons = [...g.episodeBySeason.keys()].sort((a, b) => a - b), s = seasons[seasons.length - 1];
+  const e = Math.max(...g.episodeBySeason.get(s));
+  return seasons.length > 1 || s !== 1 ? `Latest: S${pad2(s)}E${pad2(e)}` : `Latest: Episode ${e}`;
+}
 function ensureHistoryShell() {
   const page = $('#historyPage'); if (!page) return null;
   if (!$('#historyResults', page)) {
     page.innerHTML = `
       <header class="page-head">
-        <h1>Download History</h1>
-        <p class="muted" id="historySummary">Your downloaded shows, grouped by title. Removing a show here only removes its history record; it never deletes video files.</p>
-        <div class="history-toolbar" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:14px">
-          <form id="historySearchForm" role="search" style="display:flex;gap:8px;flex:1;min-width:220px">
+        <h1 tabindex="-1">Download History</h1>
+        <p class="muted">Shows you have downloaded. Removing one here only removes its history record; your video files are never deleted.</p>
+        <div class="hw-toolbar">
+          <div class="pills-row" id="historyPills" role="group" aria-label="Filter history by source">
+            <button type="button" class="pill-btn" data-act="histsrc" data-src="all" aria-pressed="false">All <span class="n"></span></button>
+            <button type="button" class="pill-btn" data-act="histsrc" data-src="wit" aria-pressed="false">WitAnime <span class="n"></span></button>
+            <button type="button" class="pill-btn" data-act="histsrc" data-src="idx" aria-pressed="false">111477 <span class="n"></span></button>
+          </div>
+          <form id="historySearchForm" class="hw-search-form" role="search">
             <label class="sr-only" for="historySearch">Search download history</label>
-            <input class="input sm" type="search" id="historySearch" placeholder="Search titles…" value="${esc(S.history.search || '')}" autocomplete="off">
+            <input class="input sm" type="search" id="historySearch" placeholder="Search by title…" value="${esc(S.history.search || '')}" autocomplete="off" spellcheck="false">
             <button class="btn sm" id="historyClearSearch" type="button" data-act="historyclearsearch" aria-label="Clear history search" ${S.history.search ? '' : 'hidden'}>Clear</button>
           </form>
-          <label class="small muted" for="historySort">Sort by</label>
-          <select class="select sm" id="historySort" aria-label="Sort download history">
-            <option value="recent" ${S.history.sort === 'recent' ? 'selected' : ''}>Most recent</option>
-            <option value="title" ${S.history.sort === 'title' ? 'selected' : ''}>Title A–Z</option>
-            <option value="episodes" ${S.history.sort === 'episodes' ? 'selected' : ''}>Most episodes</option>
-          </select>
+          <div class="hw-sort">
+            <label class="small muted" for="historySort">Sort by</label>
+            <select class="select sm" id="historySort">
+              <option value="recent">Most Recent</option>
+              <option value="title">Title (A–Z)</option>
+              <option value="episodes">Most Episodes</option>
+            </select>
+          </div>
         </div>
+        <div id="historySummary" class="small muted hw-status" role="status" aria-live="polite" aria-atomic="true"></div>
       </header>
       <section id="historyResults" aria-live="off" aria-busy="false"></section>
     `;
   }
   return page;
 }
+function histCardHtml(g, gi) {
+  const isMovie = g.media_type === 'movie', last = relTimeParts(g.last_downloaded), latest = histLatest(g);
+  const kind = (g.poster_url || '').includes('image.tmdb.org') ? 'tmdb' : 'wit';
+  const meta = isMovie ? 'Movie downloaded' : `${plural(g.episodeCount, 'episode')} downloaded`;
+  const label = `${g.title}. ${meta}${latest ? `. ${latest}` : ''}${last ? `. Last download ${last.text}` : ''}. Open details`;
+  return `
+    <article class="media-card history-media-card" data-gi="${gi}">
+      <button class="hw-card-button" type="button" data-act="histdetail" data-gi="${gi}" data-key="hist-${gi}" aria-label="${esc(label)}">
+        <span class="poster" id="historyPoster${gi}"><span class="ph">${icon(isMovie ? 'film' : 'tv', 'xl')}</span>${g.poster_url ? `<img data-remote="${esc(g.poster_url)}" data-kind="${kind}" alt="">` : ''}<span class="badge">${esc(srcName(g.source))}</span></span>
+        <span class="content">
+          <span class="title" title="${esc(g.title)}">${esc(g.title)}</span>
+          <span class="muted small">${esc(meta)}${latest ? ` · ${esc(latest.replace('Latest: ', 'up to '))}` : ''}</span>
+          <span class="muted small" ${last ? `title="${esc(last.full)}"` : ''}>${last ? `Last download ${esc(last.text)}` : 'Download date unavailable'}</span>
+        </span>
+      </button>
+    </article>`;
+}
 function renderHistoryGroups(groups) {
   const page = ensureHistoryShell(); if (!page) return;
   const episodeTotal = groups.filter(g => g.media_type !== 'movie').reduce((n, g) => n + g.episodeCount, 0);
-  const summary = $('#historySummary');
-  if (summary) summary.textContent = `${plural(groups.length, 'show')} in your history · ${plural(episodeTotal, 'episode')} recorded. Removing a show here only removes its history record; it never deletes video files.`;
-  const input = $('#historySearch');
-  if (input && input.value !== S.history.search) input.value = S.history.search;
+  const query = (S.history.search || '').trim().toLocaleLowerCase();
+  const counts = { all: groups.length, wit: 0, idx: 0 }; groups.forEach(g => { if (g.source in counts) counts[g.source]++; });
+  $$('#historyPills [data-src]').forEach(b => {
+    const on = b.dataset.src === S.history.src; b.classList.toggle('active', on); b.setAttribute('aria-pressed', String(on));
+    const n = $('.n', b); if (n) n.textContent = groups.length ? counts[b.dataset.src] : '';
+  });
+  const input = $('#historySearch'); if (input && input.value !== S.history.search) input.value = S.history.search;
   const sort = $('#historySort'); if (sort) sort.value = S.history.sort;
   const clear = $('#historyClearSearch'); if (clear) clear.hidden = !S.history.search;
-  const query = (S.history.search || '').trim().toLocaleLowerCase();
-  let visible = groups.filter(g => !query || `${g.title} ${g.source} ${g.media_type}`.toLocaleLowerCase().includes(query));
-  if (S.history.sort === 'title') visible.sort((a, b) => a.title.localeCompare(b.title));
+  let visible = groups.filter(g => (S.history.src === 'all' || g.source === S.history.src) && (!query || `${g.title} ${srcName(g.source)}`.toLocaleLowerCase().includes(query)));
+  if (S.history.sort === 'title') visible.sort((a, b) => hwCollator.compare(a.title, b.title));
   else if (S.history.sort === 'episodes') visible.sort((a, b) => b.episodeCount - a.episodeCount || b.last_downloaded - a.last_downloaded);
-  else visible.sort((a, b) => b.last_downloaded - a.last_downloaded || a.title.localeCompare(b.title));
+  else visible.sort((a, b) => b.last_downloaded - a.last_downloaded || hwCollator.compare(a.title, b.title));
+  const summary = $('#historySummary');
+  if (summary) summary.textContent = groups.length ? `${visible.length === groups.length ? plural(groups.length, 'show') : `Showing ${visible.length} of ${plural(groups.length, 'show')}`} · ${plural(episodeTotal, 'episode')} downloaded` : '';
   const results = $('#historyResults'); if (!results) return;
   if (!visible.length) {
+    const clearBtn = `<button class="btn" type="button" data-act="histclearfilters">Clear Filters</button>`;
     results.innerHTML = groups.length
-      ? `<div class="panel empty"><div class="ico">${icon('search', 'lg')}</div><h3>No history matches “${esc(S.history.search)}”</h3><p>Try another title or clear your search.</p><button class="btn" type="button" data-act="historyclearsearch">Clear search</button></div>`
-      : `<div class="panel empty"><div class="ico">${icon('clock', 'lg')}</div><h3>No download history yet</h3><p>Completed shows will appear here with their poster and downloaded-episode count.</p></div>`;
+      ? `<div class="panel empty"><div class="ico">${icon('search', 'lg')}</div><h3>${S.history.search ? `No history matches “${esc(S.history.search)}”` : 'Nothing here'}</h3><p>Try another title, or show all sources.</p><div class="hw-empty-actions">${clearBtn}</div></div>`
+      : `<div class="panel empty"><div class="ico">${icon('clock', 'lg')}</div><h3>No downloads yet</h3><p>Shows you download will appear here, so you can see what you have and pick up where you left off.</p><div class="hw-empty-actions"><button class="btn primary" type="button" data-act="nav" data-to="new">${icon('search', 'sm')}Find a Show</button></div></div>`;
     return;
   }
-  results.innerHTML = `<div class="history-grid">${visible.map((g, i) => {
-    const posterIndex = (S.history.groups || []).indexOf(g);
-    const date = g.last_downloaded ? new Date(g.last_downloaded * 1000).toLocaleDateString() : '';
-    const isMovie = g.media_type === 'movie';
-    const countLabel = isMovie ? 'Movie downloaded' : `${plural(g.episodeCount, 'episode')} downloaded`;
-    const posterKind = (g.poster_url || '').includes('image.tmdb.org') ? 'tmdb' : 'wit';
-    const posterId = `historyPoster${posterIndex >= 0 ? posterIndex : i}`;
-    return `<article class="history-card"><div class="history-poster" id="${posterId}">${icon(isMovie ? 'film' : 'tv', 'xl')}${g.poster_url ? `<img data-remote="${esc(g.poster_url)}" data-kind="${posterKind}" alt="Poster for ${esc(g.title)}">` : ''}<span class="history-source">${g.source === 'wit' ? 'WitAnime' : '111477'}</span></div><div class="history-card-body"><h3 title="${esc(g.title)}">${esc(g.title)}</h3><div class="history-count">${icon(isMovie ? 'film' : 'tv', 'sm')}<b>${esc(countLabel)}</b></div><div class="muted tiny">${date ? `Last download ${esc(date)}` : 'Download date unavailable'}</div>${!isMovie ? `<details class="history-details"><summary>${icon('list', 'sm')}Episode details</summary><div class="history-episodes">${historyEpisodesHtml(g)}</div></details>` : ''}<button class="btn danger sm history-delete" data-act="historydelete" data-source="${esc(g.source)}" data-show="${esc(g.show_id)}" data-title="${esc(g.title)}" aria-label="Remove ${esc(g.title)} from download history">${icon('trash-2', 'sm')}Remove from history</button></div></article>`;
-  }).join('')}</div>`;
+  results.innerHTML = `<div class="cards-grid hw-grid">${visible.map(g => histCardHtml(g, (S.history.groups || []).indexOf(g))).join('')}</div>`;
+  histKeepDialogFocusTarget();
+  loadPosters();
+}
+function histKeepDialogFocusTarget() {
+  const dlg = $('#historyDlg'); if (!dlg || !dlg.open || !S.histDlg) return;
+  const gi = (S.history.groups || []).indexOf(S.histDlg.group);
+  const btn = document.querySelector(`.history-media-card[data-gi="${gi}"] button`) || $('#historySearch');
+  if (btn) dialogReturnFocus.set(dlg, btn);
+}
+function histDialogRender() {
+  const g = S.histDlg && S.histDlg.group; if (!g) return;
+  const isMovie = g.media_type === 'movie', last = relTimeParts(g.last_downloaded);
+  $('#histDlgTitle').textContent = g.title;
+  $('#histDlgMeta').textContent = `${srcName(g.source)} · ${isMovie ? 'Movie' : `${plural(g.episodeCount, 'episode')} downloaded`}`;
+  $('#histDlgDate').textContent = last ? `Last download ${last.text} (${last.full})` : '';
+  const kind = (g.poster_url || '').includes('image.tmdb.org') ? 'tmdb' : 'wit';
+  $('#histDlgPoster').innerHTML = `<span class="ph">${icon(isMovie ? 'film' : 'tv', 'xl')}</span>${g.poster_url ? `<img data-remote="${esc(g.poster_url)}" data-kind="${kind}" alt="">` : ''}`;
+  $('#histDlgActions').innerHTML = `<button class="btn primary" type="button" data-act="histfind">${icon('search', 'sm')}Find on Download Screen</button><button class="btn ghost danger" type="button" data-act="histremove">${icon('trash-2', 'sm')}Remove From History</button>`;
+  $('#histDlgActions').hidden = false; $('#histDlgConfirm').hidden = true; $('#histDlgConfirm').innerHTML = '';
+  if (isMovie) $('#histDlgList').innerHTML = '<p class="muted hist-note">This movie was downloaded. History keeps a record so you don’t grab it twice.</p>';
+  else {
+    const seasons = [...g.episodeBySeason.entries()].sort((a, b) => a[0] - b[0]), showSeason = g.source !== 'wit' || seasons.length > 1;
+    $('#histDlgList').innerHTML = seasons.map(([s, eps]) => `<section class="hist-season">${showSeason ? `<div class="hist-season-head"><b>Season ${s}</b><span class="muted small">${plural(eps.size, 'episode')}</span></div>` : `<div class="hist-season-head"><b>Downloaded</b><span class="muted small">${plural(eps.size, 'episode')}</span></div>`}<p>${esc(hwRanges([...eps]).map(hwRangeText).join(', '))}</p></section>`).join('');
+  }
   loadPosters();
 }
 async function loadMissingHistoryPosters(groups) {
@@ -2183,7 +2767,7 @@ async function loadMissingHistoryPosters(groups) {
     if (!best || best.matchScore<0.78 || !best.poster) continue;
     group.poster_url=best.poster;
     const box=$(`#historyPoster${i}`);
-    if (box) { box.innerHTML=`<img data-remote="${esc(best.poster)}" data-kind="tmdb" alt="Poster for ${esc(group.title)}"><span class="history-source">${group.source==='wit'?'WitAnime':'111477'}</span>`; loadPosters(); }
+    if (box && !box.querySelector('img')) { box.insertAdjacentHTML('afterbegin', `<img data-remote="${esc(best.poster)}" data-kind="tmdb" alt="">`); loadPosters(); }
     group.media_type=best.media_type; await call('history_set_poster',group.source,group.show_id,best.poster,best.media_type);
   }
 }
@@ -2475,6 +3059,15 @@ function renderSettings() {
     </div>
 
     <div class="set-group">
+      <h2>Appearance</h2>
+      <div class="panel">
+        ${row('Mode', 'Light, dark, or follow your Windows setting.', seg('theme', [['light', 'Light'], ['dark', 'Dark'], ['system', 'Same as Windows']]))}
+        <div class="palette-block"><div class="lbl" id="paletteLbl">Color theme</div><div class="desc">Pick the colors that are easiest on your eyes. Changes apply instantly.</div>
+          <div class="palette-grid" id="paletteGrid" role="radiogroup" aria-labelledby="paletteLbl">${paletteGridHtml()}</div></div>
+      </div>
+    </div>
+
+    <div class="set-group">
       <h2>Download Locations</h2>
       <div class="panel">
         ${row('WitAnime download folder', 'Anime episodes are saved in their own show folder inside this location.', pathCtl('dir'))}
@@ -2566,7 +3159,6 @@ function renderSettings() {
             ${row('Auto-detect audio languages', 'Check audio languages when viewing 111477 versions.', sw('auto_audio_check'))}
             ${row('Collect links only (111477)', 'Do not download video files; save links instead.', sw('idx_links_only'))}
             ${row('Detailed debug logging', 'Saves verbose logs for troubleshooting.', sw('detailed'))}
-            ${row('Appearance', 'Choose light, dark, or follow your Windows theme.', seg('theme', [['light', 'Light'], ['dark', 'Dark'], ['system', 'Same as Windows']]))}
             ${row('Open program folder', 'Open the folder containing application files.', '<button class="btn sm" data-act="appdir">Open folder</button>')}
             ${row('Reset all settings', 'Restores factory defaults and re-enables the setup wizard.', '<button type="button" class="btn sm danger" data-act="reset">Reset settings...</button>', 'reset-setting-row')}
           </div>
@@ -2683,7 +3275,37 @@ const actions = {
   recscroll(el) { const track=document.getElementById(el.dataset.track); if(track) track.scrollBy({left:(Number(el.dataset.dir)||1)*Math.max(240,track.clientWidth*.8),behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'}); },
   historyclearsearch() { S.history.search = ''; if ($('#historySearch')) $('#historySearch').value = ''; renderHistoryGroups(S.history.groups || []); const input = $('#historySearch'); if (input) input.focus(); },
   historyretry: () => renderHistory(),
-  async historydelete(el) { const source=el.dataset.source, showId=el.dataset.show; const title=el.dataset.title || 'this show'; if(!source || !showId) return; const ok=await confirmDialog({title:'Remove from download history?',message:`This removes ${title} and its downloaded-episode count from History. Downloaded video files will not be deleted.`,ok:'Remove history',danger:true}); if(!ok) return; const r=await call('clear_show_history',source,showId); if(!r || !r.ok) { toast(r.error || 'Could not remove this show from history.','err'); return; } toast('Show removed from history. Downloaded files were kept.','ok'); renderHistory(); },
+  wlfilter: el => { S.watchlistFilter = el.dataset.f; wlPaint(); },
+  wlretry: () => renderWatchlist(),
+  wldownload(el) {
+    const item = (S.watchlist || []).find(x => String(x.id) === String(el.dataset.id)); if (!item) return;
+    S.watchlistDownloadTarget = { id: item.id, source: item.source, title: item.title };
+    findOnDownload(item.source, item.url || item.title);
+  },
+  histsrc: el => { S.history.src = el.dataset.src; renderHistoryGroups(S.history.groups || []); },
+  histclearfilters: () => { S.history.src = 'all'; S.history.search = ''; renderHistoryGroups(S.history.groups || []); },
+  async histdetail(el) {
+    const g = (S.history.groups || [])[+el.dataset.gi]; if (!g) return;
+    const r = await call('library_history_title', g.source, g.show_id);
+    if (!r || !r.ok || !r.item) { toast((r && r.error) || 'Could not open this title.', 'err'); return; }
+    go('library');
+    openLibraryTitle(r.item.id, false, r.item);
+  },
+  histfind() { const g = S.histDlg && S.histDlg.group; if (!g) return; $('#historyDlg').close(); findOnDownload(g.source, g.title); },
+  histremove() {
+    const g = S.histDlg && S.histDlg.group; if (!g) return;
+    $('#histDlgActions').hidden = true; const c = $('#histDlgConfirm'); c.hidden = false;
+    c.innerHTML = `<div class="hw-callout hist-confirm" role="group" aria-labelledby="histConfirmTitle">${icon('alert')}<div><b id="histConfirmTitle">Remove “${esc(g.title)}” from History?</b><p class="small muted">This only removes the history record and episode count. Your downloaded video files stay where they are.</p><p class="small hist-err" id="histConfirmErr" role="alert"></p><div class="hw-dlg-actions"><button class="btn" type="button" data-act="histremovecancel">Keep It</button><button class="btn danger solid" type="button" data-act="histremoveyes">Remove Record</button></div></div></div>`;
+    c.querySelector('[data-act="histremovecancel"]').focus();
+  },
+  histremovecancel() { const c = $('#histDlgConfirm'); c.hidden = true; c.innerHTML = ''; $('#histDlgActions').hidden = false; const b = $('#histDlgActions [data-act="histremove"]'); if (b) b.focus(); },
+  async histremoveyes(el) {
+    const g = S.histDlg && S.histDlg.group; if (!g || el.disabled) return;
+    el.disabled = true; el.textContent = 'Removing…';
+    const r = await call('clear_show_history', g.source, g.show_id);
+    if (!r || !r.ok) { el.disabled = false; el.textContent = 'Remove Record'; $('#histConfirmErr').textContent = (r && r.error) || 'Could not remove this show from history. Nothing was changed.'; return; }
+    $('#historyDlg').close(); S.histDlg = null; toast('Removed from History. Your video files were kept.', 'ok'); renderHistory();
+  },
   idxclassic() { const q = S.idx.tm.q || ($('#mainQuery').value || '').trim(); if (q) $('#mainQuery').value = q; S.idx.tm.ref = null; S.idx.tm.phase = 'idle'; startFind(q); },
   cand(el) { S.idx.cand = +el.dataset.i; renderMainResults(); },
   canduse() { const c = S.idx.cands[S.idx.cand]; if (c) loadShow(c.url); },
@@ -2749,13 +3371,22 @@ const actions = {
     try { await navigator.clipboard.writeText(S.logText); toast('Copied the technical log.', 'ok'); }
     catch { const ta = document.createElement('textarea'); ta.value = S.logText; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); toast('Copied the technical log.', 'ok'); }
   },
+  setpalette(el) {
+    set({ palette: el.dataset.id });
+    applyTheme();
+    const group = el.closest('[role=radiogroup]');
+    if (group) [...group.querySelectorAll('[role=radio]')].forEach(radio => {
+      const checked = radio === el; radio.setAttribute('aria-checked', String(checked)); radio.tabIndex = checked ? 0 : -1;
+    });
+    el.focus({ preventScroll: true });
+  },
   setseg(el) {
     const k = el.dataset.key, group = el.closest('[role=radiogroup]');
     set({ [k]: el.dataset.v });
     if (group) [...group.querySelectorAll('[role=radio]')].forEach(radio => {
       const checked = radio === el; radio.setAttribute('aria-checked', String(checked)); radio.tabIndex = checked ? 0 : -1;
     });
-    if (k === 'theme') applyTheme();
+    if (k === 'theme') { applyTheme(); const g = $('#paletteGrid'); if (g) g.innerHTML = paletteGridHtml(); }
     if (k === 'ms_type') updateSettingsDependencies();
     renderReview();
     el.focus({ preventScroll: true });
@@ -2812,9 +3443,10 @@ const actions = {
     try {
       const r = await call('watchlist_check_all');
       if (r && r.ok === true) {
-        const n = (r.results || []).filter(x => x.has_new).length;
-        if (n > 0) toast(`Found new episodes for ${n} show(s)!`, 'ok', 4000);
-        else toast('Watchlist is up to date.', 'info', 3000);
+        const n = (r.results || []).filter(x => x.has_new).length, total = (r.results || []).length || (S.watchlist || []).length;
+        S.watchlistNote = `Checked ${plural(total, 'show')} at ${new Intl.DateTimeFormat(undefined, { timeStyle: 'short' }).format(new Date())}`;
+        if (n > 0) toast(`Found new episodes for ${plural(n, 'show')}.`, 'ok', 4000);
+        else toast('Everything is up to date.', 'info', 3000);
         await renderWatchlist();
       } else toast((r && r.error) || 'Check all failed. Please try again.', 'err');
     } finally { if (el.isConnected) { el.disabled = false; el.removeAttribute('aria-busy'); el.innerHTML = old; } }
@@ -2850,7 +3482,63 @@ const actions = {
 
   // Library
   async libscan() { return runLibraryScan(false); },
-  libdetail: el => { S.libraryTrigger = el; showLibraryDetail(el.dataset.id); },
+  libdetail: (el, e) => { if (e) e.preventDefault(); openLibraryTitle(el.dataset.id); },
+  libback: (el, e) => { if (e) e.preventDefault(); closeLibraryTitle(); },
+  libtitleretry: () => { if (S.activeLibraryItem) loadLibraryTitle(S.activeLibraryItem); },
+  async libhistoryremove() {
+    const item = S.activeLibraryItem;
+    if (!item || !item.history_source || !item.history_show_id || item.history_removed) return;
+    const yes = await confirmDialog({
+      title: `Remove “${item.title}” from History?`,
+      message: 'This hides the downloaded-episode record from History. Your video files and Library entries will not be deleted. You can undo this from this page.',
+      ok: 'Remove from History', danger: true,
+    });
+    if (!yes) return;
+    const r = await call('clear_show_history', item.history_source, item.history_show_id);
+    if (!r || !r.ok) { toast((r && r.error) || 'Could not remove this title from History.', 'err'); return; }
+    item.history_removed = true;
+    resetLibraryCaches();
+    await loadLibraryTitle(item, true);
+    const body = $('#ltBody');
+    if (body) body.insertAdjacentHTML('afterbegin', `<div class="banner warn" role="status"><div class="b-txt"><b>Removed from History</b><div class="b-body">Your downloaded files are untouched.</div></div><button class="btn sm" type="button" data-act="libhistoryundo">Undo</button></div>`);
+    await renderLibrary();
+    toast('History record removed. Your files were kept.', 'ok');
+  },
+  async libhistoryundo() {
+    const item = S.activeLibraryItem;
+    if (!item || !item.history_source || !item.history_show_id || !item.history_removed) return;
+    const r = await call('restore_show_history', item.history_source, item.history_show_id);
+    if (!r || !r.ok) { toast((r && r.error) || 'Could not restore this History record.', 'err'); return; }
+    item.history_removed = false;
+    resetLibraryCaches();
+    await loadLibraryTitle(item, true);
+    await renderLibrary();
+    toast('History record restored.', 'ok');
+  },
+  libseason(el) {
+    S.libraryTitleView.season = Number(el.dataset.v);
+    libSetSeg(el.closest('[role=radiogroup]'), el.dataset.v);
+    libRenderTitleList();
+  },
+  libfilter(el) {
+    S.libraryTitleView.filter = el.dataset.v;
+    libSetSeg(el.closest('[role=radiogroup]'), el.dataset.v);
+    libRenderTitleList();
+  },
+  async libopenfolder() {
+    const item = S.activeLibraryItem;
+    if (!item || !item.path) return;
+    const r = await call('open_folder', item.path);
+    if (!r || !r.ok) toast((r && r.error) || 'Could not open the folder.', 'err');
+  },
+  libsearchdl() {
+    const item = S.activeLibraryItem;
+    if (!item) return;
+    const q = $('#mainQuery');
+    if (q) q.value = item.title || '';
+    go('new');
+    runMainSearch();
+  },
   libcat: el => { S.libraryCat = el.dataset.cat; renderLibrary(); },
   libclearsearch: () => { S.librarySearch = ''; const input = $('#libSearch'); if (input) { input.value = ''; input.focus(); } renderLibrary(); },
   libclearfilters: () => { S.librarySearch = ''; S.libraryCat = 'all'; S.libraryMissingOnly = false; if ($('#libSearch')) $('#libSearch').value = ''; updateLibraryToolbar(); renderLibrary(); },
@@ -3151,6 +3839,7 @@ function bindStatic() {
   const on = (sel, ev, fn) => { const el = $(sel); if (el) el.addEventListener(ev, fn); };
 
   on('#mainSearchForm', 'submit', e => { e.preventDefault(); runMainSearch(); });
+  on('#histDlgClose', 'click', () => $('#historyDlg').close());
   document.addEventListener('keydown', e => {
     if (e.key !== 'Enter') return;
     if (e.target && e.target.id === 'epRangeInp') { e.preventDefault(); applyEpisodeRange(); }
@@ -3203,17 +3892,6 @@ function bindStatic() {
   on('#helpClose', 'click', () => $('#helpDlg').close());
   on('#openAppDir', 'click', () => actions.appdir());
 
-  on('#missingDlgClose', 'click', () => $('#missingDlg').close());
-  on('#missingDlgSearch', 'click', () => {
-    $('#missingDlg').close();
-    if (S.activeMissing) {
-      const q = $('#mainQuery');
-      if (q) q.value = S.activeMissing.title || '';
-      go('new');
-      runMainSearch();
-    }
-  });
-
   // The downloads view needs its log container before the first render.
   const dlPage = $('#dlPage');
   if (dlPage) {
@@ -3246,6 +3924,7 @@ function bindStatic() {
   });
   document.addEventListener('change', e => {
     if (e.target && e.target.id === 'libMissingToggle') { S.libraryMissingOnly = e.target.checked; renderLibrary(); }
+    if (e.target && e.target.id === 'ltSeasonSelect') { S.libraryTitleView.season = Number(e.target.value); libRenderTitleList(); }
     if (e.target && e.target.id === 'historySort') { S.history.sort = e.target.value; renderHistoryGroups(S.history.groups || []); }
   });
 
@@ -3363,8 +4042,10 @@ async function poll() {
       prevQueueActive = active;
 
       if (!!r.library_scanning !== S.libraryScanning) {
+        const wasScanning = S.libraryScanning;
         S.libraryScanning = !!r.library_scanning;
-        if (S.screen === 'library') renderLibrary();
+        if (wasScanning && !S.libraryScanning) resetLibraryCaches();
+        if (S.screen === 'library') renderLibrary().then(refreshOpenLibraryTitle);
       }
 
       updateDot();

@@ -110,8 +110,10 @@ class SettingsAndFolders(unittest.TestCase):
         p.write_text(json.dumps({"weird": 1}))
         s = ab.Settings(p); s.update({"theme": "dark", "nope": 5})
         saved = json.loads(p.read_text())
-        self.assertEqual((saved["theme"], saved["weird"], "nope" in saved), ("dark", 1, False))
-        self.assertEqual(ab.Settings(p).data["theme"], "dark")
+        self.assertEqual((saved["theme"], saved["weird"], saved["nope"]), ("dark", 1, 5))
+        loaded = ab.Settings(p)
+        self.assertEqual(loaded.data["theme"], "dark")
+        self.assertEqual(loaded.get("nope"), 5)
 
     def test_validate_folder(self):
         d = tempfile.mkdtemp()

@@ -216,7 +216,9 @@
 
     <!-- ===================== LIBRARY ===================== -->
     <section class="view" id="view-library" aria-label="Library">
-      <div class="scroll"><div class="page" id="libraryPage"></div></div>
+      <div class="scroll" id="libListScroll"><div class="page" id="libraryPage"></div></div>
+      <!-- Title page: replaces the list while a title is open; the list underneath stays mounted -->
+      <div class="scroll" id="libTitleScroll" hidden><div class="page lt-page" id="libTitlePage"></div></div>
     </section>
 
     <!-- ===================== DOWNLOADS ===================== -->
@@ -236,13 +238,6 @@
   </main>
 </div>
 
-<!-- Missing Episodes Dialog -->
-<dialog id="missingDlg" aria-labelledby="missingDlgTitle" aria-describedby="missingDlgList"><div class="dlg">
-  <h2 id="missingDlgTitle">Missing Episodes</h2>
-  <div id="missingDlgList" class="msg" style="max-height:260px;overflow-y:auto;margin:12px 0"></div>
-  <div class="acts"><button class="btn" id="missingDlgClose">Close</button><button class="btn primary" id="missingDlgSearch">Search on Download</button></div>
-</div></dialog>
-
 <dialog id="dlg" aria-labelledby="dlgTitle" aria-describedby="dlgMsg"><div class="dlg"><h2 id="dlgTitle"></h2><div class="msg" id="dlgMsg"></div><div class="acts" id="dlgActs"></div></div></dialog>
 <dialog id="helpDlg" class="wide" aria-labelledby="helpTitle"><div class="dlg">
   <h2 id="helpTitle">WitAnime Media Manager Help</h2>
@@ -251,7 +246,7 @@
     <li><b>Smart Profiles:</b> Balanced (1080p target), Best Quality (BluRay/Remux), or Smallest Size.</li>
     <li><b>Queue:</b> Add multiple downloads and let them process safely in sequence.</li>
     <li><b>Watchlist:</b> Track ongoing shows and auto-detect new episodes.</li>
-    <li><b>Library:</b> Scan your local folders, detect missing episodes, and monitor completion.</li>
+    <li><b>Library:</b> See what is saved in your download folders and which episodes you have not downloaded yet.</li>
     <li><b>Media Server:</b> Connect Plex or Jellyfin to automatically refresh after downloads.</li>
   </ol>
   <div class="kv"><div id="aboutInfo"></div>
@@ -467,6 +462,22 @@
     <button class="btn" type="button" id="wizBackBtn" style="display:none">Back</button>
     <button class="btn primary" type="button" id="wizNextBtn">Next &rarr;</button>
   </div>
+</div></dialog>
+
+<!-- Download history: details dialog -->
+<dialog id="historyDlg" aria-labelledby="histDlgTitle" aria-describedby="histDlgMeta"><div class="dlg hw-dlg">
+  <div class="hw-dlg-head">
+    <div class="hw-dlg-poster" id="histDlgPoster" aria-hidden="true"></div>
+    <div class="hw-dlg-info">
+      <h2 id="histDlgTitle">History</h2>
+      <p class="muted" id="histDlgMeta"></p>
+      <p class="small muted" id="histDlgDate"></p>
+      <div class="hw-dlg-actions" id="histDlgActions"></div>
+      <div id="histDlgConfirm" hidden></div>
+    </div>
+  </div>
+  <div id="histDlgList" class="hw-dlg-list"></div>
+  <div class="acts"><button class="btn" id="histDlgClose" type="button">Close</button></div>
 </div></dialog>
 
 <div id="toasts" aria-live="polite"></div>

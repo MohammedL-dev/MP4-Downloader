@@ -42,7 +42,7 @@ from mediaserver_client import MediaServerClient
 logger = logging.getLogger("app_backend")
 
 
-APP_VERSION = "2.1.5"
+APP_VERSION = "2.1.6"
 SETTINGS_PATH = Path(os.environ.get("WITDL_SETTINGS") or (APP_DIR / "settings.json"))
 SCRIPT_WIT = Path(os.environ.get("WITDL_ENGINE_WIT") or (APP_DIR / "witanime_dl.py"))
 SCRIPT_IDX = Path(os.environ.get("WITDL_ENGINE_IDX") or (APP_DIR / "index_dl.py"))
@@ -178,6 +178,11 @@ class Settings:
                         try: v = max(0, min(1048576, int(v)))
                         except (TypeError, ValueError): v = 300
                     self.data[k] = v
+                elif isinstance(k, str) and k and not k.startswith("__"):
+                    # The redesigned UI can introduce settings (such as `palette`)
+                    # independently of the backend release. Preserve them rather
+                    # than silently dropping them through a DEFAULTS whitelist.
+                    self._extra[k] = v
             tmp = self.path.with_suffix(".tmp")
             try:
                 tmp.write_text(json.dumps({**self._extra, **self.data}, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -190,15 +195,15 @@ class Settings:
                 except OSError:
                     pass
             # In-memory values always reflect what the person just chose for this session; `save_error` says whether they reached the disk.
-            return dict(self.data)
+            return json.loads(json.dumps({**self._extra, **self.data}))
 
     def get(self, key, default=None):
         with self.lock:
-            return self.data.get(key, default)
+            return self.data.get(key, self._extra.get(key, default))
 
     def snapshot(self):
         with self.lock:
-            return json.loads(json.dumps(self.data))
+            return json.loads(json.dumps({**self._extra, **self.data}))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -920,6 +925,7 @@ class Api:
     def reset_settings(self):
         with self.settings.lock:
             self.settings.data = json.loads(json.dumps(DEFAULTS))
+            self.settings._extra = {}
         st = self.settings.update({})
         return {"ok": True, "settings": st, "saved": not self.settings.save_error, "save_error": self.settings.save_error}
 
@@ -1277,6 +1283,12 @@ class Api:
             ok = write()
         if not ok:
             logger.error("History write failed for %s episode %s", tracker.title, ep_id)
+        elif hasattr(self, "watchlist_mgr") and self.watchlist_mgr:
+            try:
+                episode_key = str(episode) if tracker.source == "wit" else f"{season}:{episode}"
+                self.watchlist_mgr.acknowledge_download(tracker.source, show_id, episode_key)
+            except Exception:
+                logger.debug("Could not acknowledge completed Watchlist episode", exc_info=True)
         return ok
 
     # ------------------------------------------------------------------ history <-> files on disk
@@ -2374,7 +2386,9 @@ class Api:
     # -------------------------------------------------------------------------
     @_guard
     def watchlist_list(self):
-        return {"ok": True, "items": self.watchlist_mgr.get_all()}
+        return {"ok": True, "items": self.watchlist_mgr.get_all(),
+                "background_checking": bool(self.watchlist_mgr.running),
+                "check_interval_sec": int(self.watchlist_mgr.check_interval_sec)}
 
     @_guard
     def watchlist_add(self, item):
@@ -2398,8 +2412,11 @@ class Api:
         return {"ok": self.watchlist_mgr.update_settings(int(show_id), bool(auto_check), bool(auto_queue), quality_pref, audio_pref)}
 
     @_guard
-    def watchlist_clear_new(self, show_id):
-        return {"ok": self.watchlist_mgr.clear_new_episodes(int(show_id))}
+    def watchlist_clear_new(self, show_id, episode_keys=None):
+        ok = self.watchlist_mgr.clear_new_episodes(int(show_id), episode_keys)
+        item = self.watchlist_mgr.get_show(int(show_id)) if ok else None
+        return {"ok": bool(ok), "has_new": bool(item and item.get("new_episodes")),
+                "new_episodes": item.get("new_episodes", []) if item else []}
 
     # -------------------------------------------------------------------------
     # LIBRARY
@@ -2413,6 +2430,38 @@ class Api:
         return {"ok": True, "episodes": self.library_mgr.get_item_episodes(int(item_id))}
 
     @_guard
+    def library_history_title(self, source, show_id):
+        item = self.library_mgr.get_history_item(str(source), str(show_id))
+        return {"ok": bool(item), "item": item, "error": "This show is no longer in download history." if not item else ""}
+
+    @_guard
+    def library_history_episodes(self, source, show_id):
+        return {"ok": True, "episodes": self.library_mgr.get_history_item_episodes(str(source), str(show_id))}
+
+    @_guard
+    def library_set_poster(self, item_id, poster_url):
+        from urllib.parse import urlparse
+        parsed = urlparse(str(poster_url or ""))
+        allowed_host = parsed.netloc == tmdb_client.IMG_HOST or parsed.netloc == "witanime.site" or parsed.netloc.endswith(".witanime.site")
+        if parsed.scheme != "https" or not allowed_host:
+            return {"ok": False, "error": "Only trusted TMDB or WitAnime poster URLs can be saved."}
+        try:
+            numeric_id = int(item_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "This Library title cannot store a poster."}
+        item = next((x for x in self.library_mgr.get_items() if int(x["id"]) == numeric_id), None)
+        if not self.library_mgr.set_poster(numeric_id, str(poster_url)):
+            return {"ok": False, "error": "Could not save this poster."}
+        if item and item.get("history_source") and item.get("history_show_id"):
+            db.set_download_history_poster(item["history_source"], item["history_show_id"], str(poster_url),
+                                            item.get("category") or "")
+        return {"ok": True}
+
+    @_guard
+    def library_set_category(self, item_id, category):
+        return {"ok": self.library_mgr.set_category(int(item_id), str(category))}
+
+    @_guard
     def library_scan(self, folders=None, category="auto"):
         st = self.settings.snapshot()
         if folders:
@@ -2423,17 +2472,25 @@ class Api:
             # user changed dir/dir_idx in Settings, leaving the Library scanning the
             # wrong (usually empty) folders.
             folder_specs = []
-            seen = set()
+            seen = {}
 
             def add_folder(path, folder_category="auto"):
                 path = str(path or "").strip()
                 if not path:
                     return
                 key = os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+                category_hint = str(folder_category or "auto").lower()
                 if key in seen:
+                    existing = folder_specs[seen[key]]
+                    if existing["category"] != category_hint:
+                        # One physical destination can be shared by both download
+                        # sources. Preserve that ambiguity for per-show History or
+                        # path-based classification instead of letting Anime win
+                        # merely because it was inserted first.
+                        existing["category"] = "auto"
                     return
-                seen.add(key)
-                folder_specs.append({"path": path, "category": folder_category})
+                seen[key] = len(folder_specs)
+                folder_specs.append({"path": path, "category": category_hint})
 
             add_folder(st.get("dir"), "anime")
             add_folder(st.get("dir_idx"), "tv")
@@ -2641,7 +2698,11 @@ class Api:
         ok = db.clear_download_history(source, show_id)
         if legacy_show_id and legacy_show_id != show_id:
             ok = db.clear_download_history(source, legacy_show_id) and ok
-        return {"ok": ok}
+        return {"ok": ok, "undoable": bool(ok)}
+
+    @_guard
+    def restore_show_history(self, source, show_id):
+        return {"ok": db.restore_download_history(source, show_id)}
 
     # -------------------------------------------------------------------------
     # NOTIFICATIONS

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import ntpath
 import os
 import re
 import threading
@@ -35,6 +36,7 @@ P_ANIME_EP = re.compile(
     r"^(?:\[(?P<group>[^\]]+)\][._ -]*)?(?P<title>.+?)[._ -]+(?:-\s*)?(?:[Ee]p?(?:isode)?[._ -]*)?(?P<ep>\d{1,3})(?:\s*\[|\s*\(|\.|\s*$)",
     re.I,
 )
+P_LEADING_EP = re.compile(r"^\s*(?:EP(?:ISODE)?|E)\s*(?P<ep>\d{1,3})(?:\s*[-–]\s*(?:E)?(?P<ep_end>\d{1,3}))?\b", re.I)
 P_EP_ONLY = re.compile(
     r"^(?:[Ee]p?(?:isode)?[._ -]*)?(?P<ep>\d{1,3})(?:-[Ee]?(?P<ep_end>\d{1,3}))?[._ -]*(?P<rest>.*)$",
     re.I,
@@ -82,6 +84,20 @@ def parse_video_filename(filename: str, parent_folder: str = "") -> Optional[Dic
             return {"title": title, "season": int(m.group("season")), "episode": int(m.group("ep")),
                     "episode_end": None, "ext": ext, "is_episode": True}
 
+    # Common WitAnime output: "E07 - [Witanime.com] RZKHIS4S EP 07 FHD".
+    # The filename contains no usable show title; use the containing show folder
+    # and retain the leading episode number rather than indexing it as a movie.
+    m = P_LEADING_EP.match(stem)
+    if m and parent_folder and not _season_folder_name(parent_folder):
+        return {
+            "title": clean_title(parent_folder.replace("-", " ")),
+            "season": folder_season or 1,
+            "episode": int(m.group("ep")),
+            "episode_end": int(m.group("ep_end")) if m.group("ep_end") else None,
+            "ext": ext,
+            "is_episode": True,
+        }
+
     # A bare number is meaningful only inside a clearly named season folder.
     if folder_season is not None:
         m = P_EP_ONLY.match(stem)
@@ -117,13 +133,38 @@ def _normal_title(value: str) -> str:
     return re.sub(r"\s+", " ", clean_title(value)).casefold()
 
 
+def _identity_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(value or "").casefold())
+
+
+def _portable_basename(value: str) -> str:
+    raw = str(value or "").rstrip("\\/")
+    return ntpath.basename(raw) if "\\" in raw else os.path.basename(raw)
+
+
+def _portable_dirname(value: str) -> str:
+    raw = str(value or "")
+    suffix = (ntpath.splitext(raw)[1] if "\\" in raw else os.path.splitext(raw)[1]).lower()
+    if suffix in SUPPORTED_EXTENSIONS:
+        return ntpath.dirname(raw) if "\\" in raw else os.path.dirname(raw)
+    return raw
+
+
+def _portable_path_key(value: str) -> str:
+    raw = str(value or "").strip()
+    return ntpath.normcase(ntpath.normpath(raw)) if "\\" in raw else os.path.normcase(os.path.normpath(os.path.abspath(raw)))
+
+
 def _safe_key_title(value: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", _normal_title(value)).strip("-")
     return slug[:90] or "media"
 
 
-def _category_for(category_hint: str, path: str, parsed: Dict[str, Any]) -> str:
-    parts = [p.casefold() for p in Path(path).parts]
+def _category_for(category_hint: str, relative_path: str, parsed: Dict[str, Any]) -> str:
+    # Only inspect the path *inside* a configured scan root. Looking at the
+    # entire absolute path makes every title below a folder named "anime"
+    # appear to be anime, including ordinary TV shows.
+    parts = [p.casefold() for p in Path(relative_path).parts]
     if any(p in {"movie", "movies", "film", "films"} for p in parts):
         return "movie"
     if any(p in {"anime", "witanime", "animes"} for p in parts):
@@ -172,8 +213,9 @@ def _folder_identity(scan_root: Path, file_parent: Path, title: str) -> tuple[st
 
 
 class LibraryManager:
-    def __init__(self, db_path=None):
+    def __init__(self, db_path=None, history_db_path=None):
         self.db_path = db_path
+        self.history_db_path = history_db_path
         self.lock = threading.RLock()
         self.scanning = False
         self.scan_error = ""
@@ -181,76 +223,330 @@ class LibraryManager:
         self.scan_progress = {"scanned_files": 0, "found_shows": 0, "current_dir": "", "total_files": 0}
 
     def get_items(self, category: Optional[str] = None, search_query: str = "") -> List[Dict[str, Any]]:
+        history_shows = db.list_history_shows(self.history_db_path)
         conn = db.get_connection(self.db_path)
         try:
-            sql = "SELECT * FROM library_items WHERE 1=1"
-            params: list[Any] = []
-            if category and category != "all":
-                sql += " AND category = ?"
-                params.append(category)
-            if search_query:
-                sql += " AND title LIKE ?"
-                params.append(f"%{search_query.strip()}%")
-            sql += " ORDER BY title COLLATE NOCASE ASC;"
-
             items = []
-            for row in conn.execute(sql, params).fetchall():
+            for row in conn.execute("SELECT * FROM library_items;").fetchall():
                 item = dict(row)
+                self._apply_history_metadata(item, history_shows, conn=conn)
+                self._repair_episode_rows(item, conn)
+                # Metadata repairs can change the title or category, so apply
+                # filters after reconciliation instead of in the original SQL.
+                if category and category != "all" and item.get("category") != category:
+                    continue
+                if search_query and search_query.strip().casefold() not in str(item.get("title") or "").casefold():
+                    continue
+                hist_rows = self._history_rows_for_item(item)
                 counts = conn.execute(
-                    "SELECT COUNT(DISTINCT season || ':' || episode), COUNT(DISTINCT season) "
-                    "FROM library_episodes WHERE item_id = ?", (item["id"],)
-                ).fetchone()
-                item["episode_count"] = int(counts[0] or 0)
-                item["season_count"] = int(counts[1] or 0)
-                missing = self._compute_missing_episodes(item["id"], conn=conn)
+                    "SELECT season, episode, episode_end FROM library_episodes WHERE item_id = ?", (item["id"],)
+                ).fetchall()
+                on_disk = self._episode_sets(counts, source="disk")
+                item["episode_count"] = sum(len(numbers) for numbers in on_disk.values())
+                hist = self._episode_sets(hist_rows, source=item.get("history_source") or "")
+                item["season_count"] = len(set(on_disk) | set(hist))
+                missing = self._compute_missing_episodes(item["id"], conn=conn, history_rows=hist_rows,
+                                                          history_source=item.get("history_source") or "")
                 item["missing_episodes"] = missing
                 item["missing_count"] = sum(len(values) for values in missing.values())
                 item["path"] = item["folder_path"].split("::flat::", 1)[0]
+                item["last_scanned_at"] = item.get("last_scanned") or 0
+                item["added_at"] = item.get("added_at") or item.get("last_scanned") or 0
                 items.append(item)
+            conn.commit()  # persist canonical titles, repaired episode numbers and history-linked metadata
+            items.sort(key=lambda value: str(value.get("title") or "").casefold())
             return items
         finally:
             conn.close()
 
+    @staticmethod
+    def _episode_sets(rows, source=""):
+        seasons: Dict[int, set[int]] = {}
+        for row in rows or []:
+            season = 1 if source == "wit" else int(row["season"] or 1)
+            first = int(row["episode"] or 1)
+            last = int(row["episode_end"] or first)
+            seasons.setdefault(season, set()).update(range(first, last + 1))
+        return seasons
+
+    @staticmethod
+    def _history_category(history_show):
+        kind = str((history_show or {}).get("media_type") or "").lower()
+        return kind if kind in VALID_CATEGORIES else ""
+
+    def _find_history_match(self, title, display_path, history_shows):
+        folder = _portable_basename(display_path)
+        folder_key = _identity_key(folder)
+        title_key = _identity_key(title)
+        target_path = _portable_path_key(display_path) if display_path else ""
+        best, best_score = None, 0
+        for candidate in history_shows or []:
+            score = 0
+            aliases = {
+                _identity_key(candidate.get("show_id", "")),
+                _identity_key(candidate.get("show_title", "")),
+            }
+            if folder_key and folder_key in aliases:
+                score = 100
+            elif title_key and title_key in aliases:
+                score = 75
+            for history_path in candidate.get("paths", []):
+                history_dir = _portable_dirname(history_path)
+                if target_path and history_dir and _portable_path_key(history_dir) == target_path:
+                    score = max(score, 120)
+                    break
+            if score > best_score:
+                best, best_score = candidate, score
+        return best if best_score >= 75 else None
+
+    def _apply_history_metadata(self, item, history_shows, conn=None):
+        display_path = str(item.get("folder_path") or "").split("::flat::", 1)[0]
+        match = self._find_history_match(item.get("title", ""), display_path, history_shows)
+        if not match:
+            return item
+        source = str(match.get("source") or "")
+        show_id = str(match.get("show_id") or "")
+        canonical_title = str(match.get("show_title") or item.get("title") or "")
+        category = self._history_category(match)
+        updates = {
+            "history_source": source,
+            "history_show_id": show_id,
+        }
+        if canonical_title:
+            updates["title"] = canonical_title
+        if category and not item.get("category_override"):
+            updates["category"] = category
+        if match.get("poster_url") and not item.get("poster_url"):
+            updates["poster_url"] = match["poster_url"]
+        item.update(updates)
+        if conn is not None:
+            conn.execute(
+                "UPDATE library_items SET title=?, category=?, poster_url=CASE WHEN ?!='' THEN ? ELSE poster_url END, "
+                "history_source=?, history_show_id=? WHERE id=?",
+                (item.get("title") or "", item.get("category") or "", item.get("poster_url") or "",
+                 item.get("poster_url") or "", source, show_id, item["id"]),
+            )
+        return item
+
+    def _repair_episode_rows(self, item, conn):
+        rows = conn.execute("SELECT id, file_path, season, episode, episode_end FROM library_episodes WHERE item_id=?",
+                            (item["id"],)).fetchall()
+        changed = False
+        for row in rows:
+            path = str(row["file_path"] or "")
+            filename = _portable_basename(path)
+            parent = _portable_basename(_portable_dirname(path))
+            # A season folder is not the title; the parser's caller should pass
+            # its parent show directory when resolving a leading episode label.
+            if _season_folder_name(parent):
+                parent = _portable_basename(_portable_dirname(_portable_dirname(path)))
+            parsed = parse_video_filename(filename, parent)
+            if not parsed or not parsed.get("is_episode"):
+                continue
+            season = int(parsed.get("season") or 1)
+            episode = int(parsed.get("episode") or 1)
+            episode_end = parsed.get("episode_end")
+            if (season, episode, episode_end) != (int(row["season"] or 1), int(row["episode"] or 1), row["episode_end"]):
+                conn.execute("UPDATE library_episodes SET season=?, episode=?, episode_end=?, title=? WHERE id=?",
+                             (season, episode, episode_end, item.get("title") or parsed.get("title") or "", row["id"]))
+                changed = True
+        if changed:
+            conn.commit()
+
+    def _history_rows_for_item(self, item):
+        source, show_id = item.get("history_source"), item.get("history_show_id")
+        if not source or not show_id:
+            return []
+        try:
+            return db.get_download_history(source, show_id, db_path=self.history_db_path)
+        except Exception:
+            logger.warning("Could not read episode history for Library item %s", item.get("id"), exc_info=True)
+            return []
+
     def get_item_episodes(self, item_id: int) -> List[Dict[str, Any]]:
         conn = db.get_connection(self.db_path)
         try:
+            row = conn.execute("SELECT * FROM library_items WHERE id = ?", (item_id,)).fetchone()
+            if not row:
+                return []
+            item = dict(row)
+            self._apply_history_metadata(item, db.list_history_shows(self.history_db_path), conn=conn)
+            conn.commit()
             rows = conn.execute(
                 "SELECT * FROM library_episodes WHERE item_id = ? ORDER BY season ASC, episode ASC;",
                 (item_id,),
             ).fetchall()
             episodes: list[Dict[str, Any]] = []
             present: Dict[int, set[int]] = {}
+            disk_rows: Dict[tuple[int, int], Dict[str, Any]] = {}
             for row in rows:
-                item = dict(row)
+                episode_item = dict(row)
                 try:
-                    item["subtitles"] = json.loads(item.pop("subtitles_json", "[]") or "[]")
+                    episode_item["subtitles"] = json.loads(episode_item.pop("subtitles_json", "[]") or "[]")
                 except (TypeError, ValueError):
-                    item["subtitles"] = []
-                season = int(item.get("season") or 1)
-                episode = int(item.get("episode") or 1)
-                present.setdefault(season, set()).update(range(episode, int(item.get("episode_end") or episode) + 1))
-                item.update({
-                    "season_number": season,
-                    "episode_number": episode,
-                    "file_name": Path(item.get("file_path") or "").name,
-                    "is_missing": False,
-                })
-                episodes.append(item)
+                    episode_item["subtitles"] = []
+                season = int(episode_item.get("season") or 1)
+                first = int(episode_item.get("episode") or 1)
+                last = int(episode_item.get("episode_end") or first)
+                for number in range(first, last + 1):
+                    present.setdefault(season, set()).add(number)
+                    disk_rows[(season, number)] = episode_item
 
-            for season, numbers in present.items():
-                if not numbers:
+            history_rows = self._history_rows_for_item(item)
+            history_sets = self._episode_sets(history_rows, source=item.get("history_source") or "")
+            seasons = set(present) | set(history_sets)
+            for season in sorted(seasons):
+                known = present.get(season, set()) | history_sets.get(season, set())
+                if not known:
                     continue
-                for missing in sorted(set(range(1, max(numbers) + 1)) - numbers):
-                    episodes.append({"season_number": season, "episode_number": missing,
-                                     "is_missing": True, "file_path": "", "file_name": "Missing Episode",
-                                     "title": "Missing Episode", "subtitles": []})
-            episodes.sort(key=lambda e: (e.get("season_number", 1), e.get("episode_number", 1),
-                                         bool(e.get("is_missing"))))
+                for number in sorted(known):
+                    disk = disk_rows.get((season, number))
+                    if disk:
+                        result = dict(disk)
+                        result.update({
+                            "season_number": season,
+                            "episode_number": number,
+                            "file_name": _portable_basename(result.get("file_path") or ""),
+                            "is_missing": False,
+                            "download_state": "on_disk",
+                        })
+                    else:
+                        state = "downloaded_before" if number in history_sets.get(season, set()) else "not_downloaded"
+                        result = {
+                            "season_number": season,
+                            "episode_number": number,
+                            "is_missing": True,
+                            "download_state": state,
+                            "file_path": "",
+                            "file_name": "",
+                            "title": "Episode",
+                            "subtitles": [],
+                        }
+                    episodes.append(result)
+            episodes.sort(key=lambda e: (e.get("season_number", 1), e.get("episode_number", 1)))
             return episodes
         finally:
             conn.close()
 
-    def _compute_missing_episodes(self, item_id: int, conn=None) -> Dict[str, List[int]]:
+    def get_history_item(self, source: str, show_id: str) -> Optional[Dict[str, Any]]:
+        rows = db.get_download_history(source, show_id, db_path=self.history_db_path)
+        if not rows:
+            return None
+        key = db.canonical_show_key(source, show_id)
+        shows = db.list_history_shows(self.history_db_path)
+        match = next((x for x in shows if x.get("source") == source and
+                      db.canonical_show_key(source, x.get("show_id")) == key), None)
+        if not match:
+            return None
+
+        # Prefer the actual Library record so History and Library always open the
+        # same item, including its current disk files and user overrides.
+        for item in self.get_items():
+            if item.get("history_source") == source and item.get("history_show_id") and                     db.canonical_show_key(source, item.get("history_show_id")) == key:
+                return item
+
+        media_type = self._history_category(match) or ("anime" if source == "wit" else "tv")
+        title = str(match.get("show_title") or show_id)
+        file_paths = [str(x.get("file_path") or "") for x in rows if x.get("file_path")]
+        existing_files = [path for path in file_paths if os.path.isfile(path)]
+        folder = _portable_dirname(existing_files[0]) if existing_files else (_portable_dirname(file_paths[0]) if file_paths else "")
+        disk_count = 0
+        for row in rows:
+            path = str(row.get("file_path") or "")
+            if path and os.path.isfile(path):
+                disk_count += int(row.get("episode_end") or row.get("episode") or 1) - int(row.get("episode") or 1) + 1
+        season_sets = self._episode_sets(rows, source=source)
+        return {
+            "id": f"history:{source}:{key}",
+            "category": media_type,
+            "category_override": "",
+            "title": title,
+            "folder_path": folder,
+            "path": folder,
+            "poster_url": match.get("poster_url") or "",
+            "history_source": source,
+            "history_show_id": match.get("show_id") or show_id,
+            "history_only": True,
+            "episode_count": disk_count,
+            "season_count": len(season_sets),
+            "total_episodes": sum(len(nums) for nums in season_sets.values()),
+            "downloaded_episodes": disk_count,
+            "missing_count": max(0, sum(len(nums) for nums in season_sets.values()) - disk_count),
+            "last_scanned": 0,
+            "last_scanned_at": 0,
+            "added_at": min((float(x.get("downloaded_at") or 0) for x in rows), default=0),
+        }
+
+    def get_history_item_episodes(self, source: str, show_id: str) -> List[Dict[str, Any]]:
+        item = self.get_history_item(source, show_id)
+        if not item:
+            return []
+        if not item.get("history_only"):
+            return self.get_item_episodes(item["id"])
+
+        rows = db.get_download_history(source, show_id, db_path=self.history_db_path)
+        by_episode: Dict[tuple[int, int], Dict[str, Any]] = {}
+        history_sets = self._episode_sets(rows, source=source)
+        for row in rows:
+            season = 1 if source == "wit" else int(row.get("season") or 1)
+            first, last = int(row.get("episode") or 1), int(row.get("episode_end") or row.get("episode") or 1)
+            path = str(row.get("file_path") or "")
+            on_disk = bool(path and os.path.isfile(path))
+            for number in range(first, last + 1):
+                by_episode[(season, number)] = {
+                    "season_number": season,
+                    "episode_number": number,
+                    "is_missing": not on_disk,
+                    "download_state": "on_disk" if on_disk else "downloaded_before",
+                    "file_path": path if on_disk else "",
+                    "file_name": _portable_basename(path) if on_disk else "",
+                    "title": "Episode",
+                    "subtitles": [],
+                }
+        result = []
+        for season, numbers in sorted(history_sets.items()):
+            if not numbers:
+                continue
+            for number in range(1, max(numbers) + 1):
+                result.append(by_episode.get((season, number), {
+                    "season_number": season,
+                    "episode_number": number,
+                    "is_missing": True,
+                    "download_state": "not_downloaded",
+                    "file_path": "",
+                    "file_name": "",
+                    "title": "Episode",
+                    "subtitles": [],
+                }))
+        result.sort(key=lambda e: (e["season_number"], e["episode_number"]))
+        return result
+
+    def set_poster(self, item_id, poster_url: str) -> bool:
+        with db._write_lock:
+            conn = db.get_connection(self.db_path)
+            try:
+                cur = conn.execute("UPDATE library_items SET poster_url=? WHERE id=?", (poster_url, item_id))
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def set_category(self, item_id, category: str) -> bool:
+        category = str(category or "").lower()
+        if category not in VALID_CATEGORIES:
+            return False
+        with db._write_lock:
+            conn = db.get_connection(self.db_path)
+            try:
+                cur = conn.execute("UPDATE library_items SET category=?, category_override=? WHERE id=?",
+                                   (category, category, item_id))
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    def _compute_missing_episodes(self, item_id: int, conn=None, history_rows=None,
+                                  history_source: str = "") -> Dict[str, List[int]]:
         owned = conn is None
         connection = conn or db.get_connection(self.db_path)
         try:
@@ -258,18 +554,14 @@ class LibraryManager:
                 "SELECT season, episode, episode_end FROM library_episodes WHERE item_id = ? ORDER BY season, episode;",
                 (item_id,),
             ).fetchall()
-            seasons: Dict[int, set[int]] = {}
-            for row in rows:
-                season = int(row["season"] or 1)
-                start = int(row["episode"] or 1)
-                end = int(row["episode_end"] or start)
-                seasons.setdefault(season, set()).update(range(start, end + 1))
+            disk = self._episode_sets(rows, source="disk")
+            history = self._episode_sets(history_rows or [], source=history_source)
             missing = {}
-            for season, numbers in seasons.items():
-                if numbers:
-                    gaps = sorted(set(range(1, max(numbers) + 1)) - numbers)
-                    if gaps:
-                        missing[f"Season {season}"] = gaps
+            for season in sorted(set(disk) | set(history)):
+                known = disk.get(season, set()) | history.get(season, set())
+                gaps = sorted(set(range(1, max(known) + 1)) - disk.get(season, set())) if known else []
+                if gaps:
+                    missing[f"Season {season}"] = gaps
             return missing
         finally:
             if owned:
@@ -277,8 +569,7 @@ class LibraryManager:
 
     @staticmethod
     def _normalise_folder_specs(folder_paths: Iterable[Any], default_category: str) -> list[dict[str, str]]:
-        specs: list[dict[str, str]] = []
-        seen: set[str] = set()
+        merged: Dict[str, dict[str, str]] = {}
         for entry in folder_paths or []:
             if isinstance(entry, dict):
                 raw_path = entry.get("path") or entry.get("folder") or ""
@@ -293,11 +584,14 @@ class LibraryManager:
                 continue
             path = str(Path(raw_path).expanduser().resolve())
             marker = os.path.normcase(path)
-            if marker in seen:
-                continue
-            seen.add(marker)
-            specs.append({"path": path, "category": str(category or "auto").lower()})
-        return specs
+            category = str(category or "auto").lower()
+            if marker not in merged:
+                merged[marker] = {"path": path, "category": category}
+            elif merged[marker]["category"] != category:
+                # A single physical folder configured as both Anime and TV is
+                # ambiguous: let per-show History/category metadata decide.
+                merged[marker]["category"] = "auto"
+        return list(merged.values())
 
     def scan_directories(self, folder_paths: Iterable[Any], category: str = "auto",
                          on_progress: Optional[Callable] = None):
@@ -342,6 +636,7 @@ class LibraryManager:
         discovered: Dict[str, Dict[str, Any]] = {}
         scanned_roots = [str(Path(spec["path"]).resolve()) for spec in folder_specs]
         discovered_paths: set[str] = set()
+        history_shows = db.list_history_shows(self.history_db_path)
 
         for spec in folder_specs:
             scan_root = Path(spec["path"]).resolve()
@@ -378,12 +673,29 @@ class LibraryManager:
                     title = clean_title(parsed["title"])
                     if not title:
                         continue
-                    cat = _category_for(category_hint, full_path, parsed)
+                    relative_path = os.path.relpath(full_path, str(scan_root))
+                    cat = _category_for(category_hint, relative_path, parsed)
+                    history_match = self._find_history_match(title, display_path, history_shows)
+                    poster_url = str(history_match.get("poster_url") or "") if history_match else ""
+                    history_source = str(history_match.get("source") or "") if history_match else ""
+                    history_show_id = str(history_match.get("show_id") or "") if history_match else ""
+                    if history_match:
+                        title = clean_title(history_match.get("show_title") or title)
+                        history_category = self._history_category(history_match)
+                        if history_category:
+                            cat = history_category
                     key = f"{cat}:{identity.casefold()}:{_normal_title(title)}"
                     show = discovered.setdefault(key, {
                         "category": cat, "title": title, "folder_path": identity,
                         "display_path": display_path, "episodes": {}, "total_size": 0,
+                        "poster_url": poster_url, "history_source": history_source,
+                        "history_show_id": history_show_id,
                     })
+                    if poster_url and not show.get("poster_url"):
+                        show["poster_url"] = poster_url
+                    if history_source and not show.get("history_source"):
+                        show["history_source"] = history_source
+                        show["history_show_id"] = history_show_id
                     # Keep one database record per actual file. If the same file is
                     # encountered through overlapping configured roots, it is skipped.
                     show["episodes"][full_path] = {
@@ -429,16 +741,25 @@ class LibraryManager:
                     episodes = list(show["episodes"].values())
                     conn.execute(
                         """INSERT INTO library_items (
-                               category, title, folder_path, total_episodes, downloaded_episodes,
-                               total_size, status, last_scanned
-                           ) VALUES (?, ?, ?, ?, ?, ?, 'incomplete', ?)
+                               category, title, folder_path, poster_url, total_episodes, downloaded_episodes,
+                               total_size, status, last_scanned, added_at, history_source, history_show_id
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'incomplete', ?, ?, ?, ?)
                            ON CONFLICT(folder_path) DO UPDATE SET
-                               title = excluded.title, category = excluded.category,
+                               title = excluded.title,
+                               category = CASE WHEN COALESCE(library_items.category_override, '') != ''
+                                               THEN library_items.category_override ELSE excluded.category END,
+                               poster_url = CASE WHEN excluded.poster_url != '' THEN excluded.poster_url
+                                                 ELSE library_items.poster_url END,
                                total_episodes = excluded.total_episodes,
                                downloaded_episodes = excluded.downloaded_episodes,
-                               total_size = excluded.total_size, last_scanned = excluded.last_scanned;""",
-                        (show["category"], show["title"], show["folder_path"], len(episodes), len(episodes),
-                         show["total_size"], now),
+                               total_size = excluded.total_size, last_scanned = excluded.last_scanned,
+                               history_source = CASE WHEN excluded.history_source != '' THEN excluded.history_source
+                                                     ELSE library_items.history_source END,
+                               history_show_id = CASE WHEN excluded.history_show_id != '' THEN excluded.history_show_id
+                                                      ELSE library_items.history_show_id END;""",
+                        (show["category"], show["title"], show["folder_path"], show.get("poster_url", ""),
+                         len(episodes), len(episodes), show["total_size"], now, now,
+                         show.get("history_source", ""), show.get("history_show_id", "")),
                     )
                     row = conn.execute("SELECT id FROM library_items WHERE folder_path = ?", (show["folder_path"],)).fetchone()
                     if not row:
