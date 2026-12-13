@@ -244,3 +244,18 @@ dialog::backdrop{background:rgba(14,10,6,.58)}
 @media (max-width:620px){.hw-dlg-head{grid-template-columns:72px minmax(0,1fr);gap:14px}.hw-sort{margin-left:0}.hw-search-form{max-width:none}}
 /* Queue source badges: theme tokens instead of fixed orange/blue that clash with most themes */
 :root[data-theme] .source-badge.wit,:root[data-theme] .source-badge.idx{background:var(--surface-2);color:var(--text);border:1px solid var(--border-strong)}
+
+/* UI audit fixes ------------------------------------------------------------------------------ */
+/* Queue: compact cell padding so the Priority and Actions columns fit, actions stay on one line, Cancel reads as destructive. */
+.queue-table th, .queue-table td { padding-left: 10px; padding-right: 10px; }
+.queue-table th:first-child, .queue-table td:first-child { padding-left: 16px; }
+.queue-table th:last-child, .queue-table td:last-child { padding-right: 16px; }
+@media (min-width: 761px) {
+  .queue-table .queue-primary-actions { flex-wrap: nowrap; white-space: nowrap; }
+  .queue-table td[data-label="Actions"] { width: 1%; white-space: nowrap; }
+  .queue-table td[data-label="Progress"] { min-width: 96px !important; }
+}
+.queue-table .btn.ghost.danger, .queue-more-menu .btn.ghost.danger { color: var(--err); }
+.queue-table .btn.ghost.danger:hover:not(:disabled), .queue-more-menu .btn.ghost.danger:hover:not(:disabled) { background: var(--err-soft); }
+/* Watchlist cards carry actions under the poster: a slightly shorter poster keeps them on screen in a typical 800px-tall window. */
+.media-card.wl-card .poster { aspect-ratio: 3 / 4; }

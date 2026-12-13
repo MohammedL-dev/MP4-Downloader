@@ -11,7 +11,6 @@ import sqlite3
 import threading
 import time
 import unicodedata
-import uuid
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -35,7 +34,7 @@ def get_connection(db_path=None) -> sqlite3.Connection:
     return conn
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 MIGRATIONS = {
     1: """
@@ -149,17 +148,149 @@ MIGRATIONS = {
       WHERE media_type IS NULL OR media_type = '';
     """,
     4: """
-    ALTER TABLE library_items ADD COLUMN added_at REAL DEFAULT 0;
-    ALTER TABLE library_items ADD COLUMN category_override TEXT DEFAULT '';
-    ALTER TABLE library_items ADD COLUMN history_source TEXT DEFAULT '';
-    ALTER TABLE library_items ADD COLUMN history_show_id TEXT DEFAULT '';
-    UPDATE library_items SET added_at = last_scanned WHERE added_at IS NULL OR added_at = 0;
-    """
+    -- Older installations may have a history-only database with migration
+    -- markers but without the Library tables. Ensure the base tables exist
+    -- before applying additive Library metadata columns.
+    CREATE TABLE IF NOT EXISTS library_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        category TEXT NOT NULL,
+        title TEXT NOT NULL,
+        folder_path TEXT NOT NULL UNIQUE,
+        poster_url TEXT DEFAULT '',
+        year INTEGER DEFAULT 0,
+        tmdb_id INTEGER DEFAULT 0,
+        total_episodes INTEGER DEFAULT 0,
+        downloaded_episodes INTEGER DEFAULT 0,
+        total_size INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'incomplete',
+        last_scanned REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS library_episodes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER NOT NULL,
+        season INTEGER DEFAULT 1,
+        episode INTEGER NOT NULL,
+        episode_end INTEGER,
+        title TEXT DEFAULT '',
+        file_path TEXT NOT NULL UNIQUE,
+        file_size INTEGER DEFAULT 0,
+        container TEXT DEFAULT '',
+        subtitles_json TEXT DEFAULT '[]',
+        FOREIGN KEY (item_id) REFERENCES library_items(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_lib_ep_item ON library_episodes(item_id, season, episode);
+    CREATE TABLE IF NOT EXISTS library_episode_metadata (
+        item_id INTEGER NOT NULL,
+        season INTEGER NOT NULL DEFAULT 1,
+        episode INTEGER NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        air_date TEXT DEFAULT '',
+        source TEXT DEFAULT 'tmdb',
+        updated_at REAL NOT NULL,
+        PRIMARY KEY(item_id, season, episode),
+        FOREIGN KEY (item_id) REFERENCES library_items(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_library_ep_meta_item
+        ON library_episode_metadata(item_id, season, episode);
+    """,
+    5: """
+    -- Columns and metadata tables are added idempotently by _ensure_library_schema.
+    """,
 }
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, declaration: str) -> None:
+    """Add a column when an older/partially migrated database does not have it."""
+    columns = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+
+def _ensure_library_schema(conn: sqlite3.Connection) -> None:
+    """Repair Library schema even when a previous release recorded a migration too early.
+
+    Some installations have valid schema_migrations rows but are missing one or more
+    Library tables/columns. The migration ledger is therefore not treated as proof
+    that the physical schema is complete. This is safe to run on every startup.
+    """
+    conn.execute("""CREATE TABLE IF NOT EXISTS library_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        category TEXT NOT NULL DEFAULT 'tv', title TEXT NOT NULL DEFAULT '',
+        folder_path TEXT NOT NULL UNIQUE, poster_url TEXT DEFAULT '', year INTEGER DEFAULT 0,
+        tmdb_id INTEGER DEFAULT 0, total_episodes INTEGER DEFAULT 0,
+        downloaded_episodes INTEGER DEFAULT 0, total_size INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'incomplete', last_scanned REAL NOT NULL DEFAULT 0
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS library_episodes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL,
+        season INTEGER DEFAULT 1, episode INTEGER NOT NULL, episode_end INTEGER,
+        title TEXT DEFAULT '', file_path TEXT NOT NULL UNIQUE, file_size INTEGER DEFAULT 0,
+        container TEXT DEFAULT '', subtitles_json TEXT DEFAULT '[]',
+        FOREIGN KEY (item_id) REFERENCES library_items(id) ON DELETE CASCADE
+    )""")
+    # Repair base columns too: some older/cancelled migrations left a table
+    # present but only partially populated. Defaults keep the repair additive.
+    for column, declaration in (
+        ("category", "TEXT NOT NULL DEFAULT 'tv'"),
+        ("title", "TEXT NOT NULL DEFAULT ''"),
+        ("folder_path", "TEXT NOT NULL DEFAULT ''"),
+        ("poster_url", "TEXT DEFAULT ''"),
+        ("year", "INTEGER DEFAULT 0"),
+        ("tmdb_id", "INTEGER DEFAULT 0"),
+        ("total_episodes", "INTEGER DEFAULT 0"),
+        ("downloaded_episodes", "INTEGER DEFAULT 0"),
+        ("total_size", "INTEGER DEFAULT 0"),
+        ("status", "TEXT DEFAULT 'incomplete'"),
+        ("last_scanned", "REAL NOT NULL DEFAULT 0"),
+        ("category_override", "TEXT DEFAULT ''"),
+        ("metadata_source", "TEXT DEFAULT ''"),
+        ("metadata_checked_at", "REAL DEFAULT 0"),
+        ("episode_metadata_checked_at", "REAL DEFAULT 0"),
+        ("metadata_title", "TEXT DEFAULT ''"),
+        ("episode_metadata_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("rating", "REAL DEFAULT NULL"),
+        ("added_at", "REAL DEFAULT 0"),
+        ("history_source", "TEXT DEFAULT ''"),
+        ("history_show_id", "TEXT DEFAULT ''"),
+        ("mal_id", "INTEGER DEFAULT 0"),
+        ("anilist_id", "INTEGER DEFAULT 0"),
+        ("anime_tmdb_season", "INTEGER NOT NULL DEFAULT 1"),
+        ("anime_metadata_checked_at", "REAL DEFAULT 0"),
+        ("anime_metadata_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("anime_relations_json", "TEXT DEFAULT '[]'"),
+        ("is_demo", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        _ensure_column(conn, "library_items", column, declaration)
+    for column, declaration in (
+        ("item_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("season", "INTEGER DEFAULT 1"),
+        ("episode", "INTEGER NOT NULL DEFAULT 1"),
+        ("episode_end", "INTEGER"),
+        ("title", "TEXT DEFAULT ''"),
+        ("file_path", "TEXT NOT NULL DEFAULT ''"),
+        ("file_size", "INTEGER DEFAULT 0"),
+        ("container", "TEXT DEFAULT ''"),
+        ("subtitles_json", "TEXT DEFAULT '[]'"),
+    ):
+        _ensure_column(conn, "library_episodes", column, declaration)
+    conn.execute("""CREATE TABLE IF NOT EXISTS library_episode_metadata (
+        item_id INTEGER NOT NULL, season INTEGER NOT NULL DEFAULT 1,
+        episode INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '',
+        air_date TEXT DEFAULT '', rating REAL DEFAULT NULL, season_rating REAL DEFAULT NULL,
+        source TEXT DEFAULT 'tmdb', updated_at REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(item_id, season, episode),
+        FOREIGN KEY (item_id) REFERENCES library_items(id) ON DELETE CASCADE
+    )""")
+    _ensure_column(conn, "library_episode_metadata", "rating", "REAL DEFAULT NULL")
+    _ensure_column(conn, "library_episode_metadata", "season_rating", "REAL DEFAULT NULL")
+    _ensure_column(conn, "library_episode_metadata", "rating_scale", "REAL DEFAULT 10")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_lib_ep_item ON library_episodes(item_id, season, episode)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_library_ep_meta_item ON library_episode_metadata(item_id, season, episode)")
+    conn.execute("UPDATE library_items SET metadata_title = title WHERE COALESCE(tmdb_id, 0) > 0 AND COALESCE(metadata_title, '') = ''")
+
+
 def init_db(db_path=None):
-    """Run migrations up to current SCHEMA_VERSION."""
+    """Run migrations and then repair incomplete schemas regardless of migration markers."""
     with _write_lock:
         conn = get_connection(db_path)
         try:
@@ -168,26 +299,9 @@ def init_db(db_path=None):
             applied = {r[0] for r in cur.fetchall()}
             for v in range(1, SCHEMA_VERSION + 1):
                 if v not in applied and v in MIGRATIONS:
-                    if v == 4:
-                        # Standalone legacy history stores do not have the Library's
-                        # base table. Apply this metadata migration only when present.
-                        has_library = conn.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_items'"
-                        ).fetchone()
-                        if has_library:
-                            columns = {row[1] for row in conn.execute("PRAGMA table_info(library_items)").fetchall()}
-                            for name, declaration in (
-                                ("added_at", "REAL DEFAULT 0"),
-                                ("category_override", "TEXT DEFAULT ''"),
-                                ("history_source", "TEXT DEFAULT ''"),
-                                ("history_show_id", "TEXT DEFAULT ''"),
-                            ):
-                                if name not in columns:
-                                    conn.execute(f"ALTER TABLE library_items ADD COLUMN {name} {declaration}")
-                            conn.execute("UPDATE library_items SET added_at = last_scanned WHERE added_at IS NULL OR added_at = 0")
-                    else:
-                        conn.executescript(MIGRATIONS[v])
+                    conn.executescript(MIGRATIONS[v])
                     conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);", (v, time.time()))
+            _ensure_library_schema(conn)
             conn.commit()
         finally:
             conn.close()
@@ -259,15 +373,13 @@ CREATE TABLE IF NOT EXISTS history_suppressed (
     episode_key TEXT NOT NULL,
     PRIMARY KEY (source, show_key, episode_key)
 );
-CREATE TABLE IF NOT EXISTS history_deleted (
-    batch_id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS history_trash (
     source TEXT NOT NULL,
     show_key TEXT NOT NULL,
-    show_id TEXT NOT NULL,
+    rows_json TEXT NOT NULL DEFAULT '[]',
     deleted_at REAL NOT NULL,
-    payload_json TEXT NOT NULL
+    PRIMARY KEY (source, show_key)
 );
-CREATE INDEX IF NOT EXISTS idx_history_deleted_lookup ON history_deleted(source, show_key, deleted_at);
 """
 _HISTORY_COLUMNS = (("poster_url", "TEXT DEFAULT ''"), ("media_type", "TEXT DEFAULT ''"),
                     ("show_key", "TEXT DEFAULT ''"), ("origin", "TEXT DEFAULT 'download'"))
@@ -596,17 +708,11 @@ def list_history_shows(db_path=None) -> list:
     conn = get_history_connection(db_path)
     try:
         shows = {}
-        for r in conn.execute("SELECT source, show_id, show_title, media_type, show_key, file_path, poster_url FROM download_history "
+        for r in conn.execute("SELECT source, show_id, show_title, media_type, show_key, file_path FROM download_history "
                               "ORDER BY downloaded_at DESC, id DESC").fetchall():
             s = shows.setdefault((r["source"], r["show_key"]), {
                 "source": r["source"], "show_id": r["show_id"], "show_title": r["show_title"],
-                "media_type": r["media_type"] or "", "poster_url": r["poster_url"] or "", "paths": []})
-            if not s["poster_url"] and r["poster_url"]:
-                s["poster_url"] = r["poster_url"]
-            if not s["show_title"] and r["show_title"]:
-                s["show_title"] = r["show_title"]
-            if not s["media_type"] and r["media_type"]:
-                s["media_type"] = r["media_type"]
+                "media_type": r["media_type"] or "", "paths": []})
             if r["file_path"] and r["file_path"] not in s["paths"]:
                 s["paths"].append(r["file_path"])
         return list(shows.values())
@@ -630,59 +736,65 @@ def set_download_history_poster(source: str, show_id: str, poster_url: str, medi
 
 
 def clear_download_history(source: str, show_id: str, db_path=None) -> bool:
-    """Soft-delete a show from active History, retaining a restorable snapshot."""
+    """Soft-delete a show from History so it can be restored with Undo."""
     with _write_lock:
         conn = get_history_connection(db_path)
         try:
             key = canonical_show_key(source, show_id)
-            rows = [dict(r) for r in conn.execute(
-                "SELECT * FROM download_history WHERE source=? AND show_key=? ORDER BY downloaded_at, id",
+            rows = [dict(row) for row in conn.execute(
+                "SELECT * FROM download_history WHERE source=? AND show_key=? ORDER BY id",
                 (str(source), key),
             ).fetchall()]
             if rows:
                 conn.execute(
-                    "INSERT INTO history_deleted(batch_id, source, show_key, show_id, deleted_at, payload_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (uuid.uuid4().hex, str(source), key, str(show_id), time.time(),
-                     json.dumps(rows, ensure_ascii=False)),
+                    "INSERT INTO history_trash(source, show_key, rows_json, deleted_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(source, show_key) DO UPDATE SET rows_json=excluded.rows_json, deleted_at=excluded.deleted_at",
+                    (str(source), key, json.dumps(rows, ensure_ascii=False), time.time()),
                 )
             conn.execute("DELETE FROM download_history WHERE source=? AND show_key=?;", (str(source), key))
             conn.execute("INSERT OR IGNORE INTO history_suppressed(source, show_key, episode_key) VALUES (?, ?, '*')",
                          (str(source), key))
-            conn.commit(); return True
+            conn.commit()
+            return True
         except Exception:
+            logging.getLogger(__name__).exception("Could not move download history to undo storage")
             return False
         finally:
             conn.close()
 
 
 def restore_download_history(source: str, show_id: str, db_path=None) -> bool:
-    """Restore the most recently removed History snapshot without overwriting newer downloads."""
+    """Restore the most recently removed show and lift its whole-show suppression."""
     with _write_lock:
         conn = get_history_connection(db_path)
         try:
             key = canonical_show_key(source, show_id)
-            deleted = conn.execute(
-                "SELECT batch_id, payload_json FROM history_deleted WHERE source=? AND show_key=? "
-                "ORDER BY deleted_at DESC LIMIT 1", (str(source), key),
+            row = conn.execute(
+                "SELECT rows_json FROM history_trash WHERE source=? AND show_key=?", (str(source), key)
             ).fetchone()
-            if not deleted:
+            if not row:
                 return False
-            rows = json.loads(deleted["payload_json"] or "[]")
-            columns = ("source", "show_id", "show_title", "season", "episode", "episode_end",
-                       "episode_key", "file_path", "downloaded_at", "poster_url", "media_type",
-                       "show_key", "origin")
-            marks = ",".join("?" for _ in columns)
-            for row in rows:
-                values = [row.get(column) for column in columns]
+            try:
+                rows = json.loads(row[0] or "[]")
+            except (TypeError, ValueError):
+                rows = []
+            for item in rows:
                 conn.execute(
-                    f"INSERT OR IGNORE INTO download_history ({','.join(columns)}) VALUES ({marks})", values
+                    "INSERT OR IGNORE INTO download_history "
+                    "(id, source, show_id, show_title, season, episode, episode_end, episode_key, file_path, "
+                    "downloaded_at, poster_url, media_type, show_key, origin) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (item.get("id"), item.get("source", source), item.get("show_id", show_id),
+                     item.get("show_title", show_id), item.get("season", 1), item.get("episode", 1),
+                     item.get("episode_end"), item.get("episode_key", ""), item.get("file_path", ""),
+                     item.get("downloaded_at", time.time()), item.get("poster_url", ""),
+                     item.get("media_type", ""), item.get("show_key", key), item.get("origin", "download")),
                 )
-            conn.execute("DELETE FROM history_deleted WHERE batch_id=?", (deleted["batch_id"],))
             conn.execute("DELETE FROM history_suppressed WHERE source=? AND show_key=? AND episode_key='*'",
                          (str(source), key))
+            conn.execute("DELETE FROM history_trash WHERE source=? AND show_key=?", (str(source), key))
             conn.commit()
-            return True
+            return bool(rows)
         except Exception:
             logging.getLogger(__name__).exception("Could not restore removed download history")
             return False

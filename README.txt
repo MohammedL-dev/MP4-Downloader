@@ -1,29 +1,21 @@
-WitAnime Downloader - UI Release and GitHub Allowlist Fix
+WitAnime Downloader — Library timeline and scan-root fix
 
-WHAT THIS PATCH FIXES
-- Adds ui/redesign.css and ui/palettes.css to the Windows release package.
-- Adds ui/icon-sparkle.png and all four UI SVG logo variants to the Windows release package.
-- Adds those same UI assets to the GitHub source-backup allowlist.
-- Adds history_sync.py to both the Windows release source list and GitHub source-backup allowlist.
-- Adds regression tests so these files cannot silently disappear from future release/backup allowlists.
+Changes
+- Episode metadata now discovers every non-empty season from TMDB TV details, then loads each season's episode list. It no longer limits the show's timeline to seasons that currently have files on disk.
+- Episode names and air dates continue to come from TMDB's TV season endpoint. Missing/future episodes are represented by the existing Library UI states.
+- When the configured download folders change, a successful scan prunes stale Library index rows outside the new configured roots. It does not delete media files, History, Watchlist, settings, or user data. If one or more configured roots are unavailable, pruning is skipped to avoid accidentally clearing an unplugged drive's index.
+- This is a source-only patch. It does not include any database, anime titles, Re:Zero/Made in Abyss/Ben 10 records, history, settings, credentials, downloads, browser profiles, caches, or installer files.
+- Installer and WebView2 setup code are not modified.
 
-APPLY
-1. Extract this ZIP into the root of your WitAnime-Downloader project folder.
-2. Allow it to replace build_windows_release.py and git_backup_safety.py.
-3. Allow it to replace the two files under tests\.
-4. Run BACKUP_AND_RELEASE.bat and choose option 1 (one-click release).
-5. Review the source files the backup script proposes. Confirm the UI assets and history_sync.py are included, then approve the GitHub backup/push.
-6. Publish as a NEW version. Do not overwrite the already-published broken release version.
+Apply
+1. Close WitAnime Downloader.
+2. Extract the ZIP over the project root, preserving the WitAnime-Downloader folder.
+3. Reopen the app and run a Library scan. Open each title once to load its full TMDB season/episode timeline.
 
-IMPORTANT
-- The patch does not contain your UI assets; it updates the allowlists so the existing files in your project are included.
-- Confirm these files still exist in your project before releasing:
-  ui\redesign.css
-  ui\palettes.css
-  ui\icon-sparkle.png
-  ui\logo.svg
-  ui\logo-black.svg
-  ui\logo-white.svg
-  ui\logo-with-sparkles.svg
-  history_sync.py
-- Windows installer/build execution must be performed on your Windows development PC.
+Notes
+- Changing the download path does not automatically create an isolated app-data database. The Library index is stored in the app's user-data database and can therefore be shared by separate copies that use the same Windows user-data location. This patch makes a successful scan reconcile the index to the currently configured roots.
+- If TMDB credentials are missing, invalid, or the network is unavailable, the app cannot fetch episode names/schedules; local files remain indexed and can be retried later.
+
+Verification
+- Focused Library, History, and UI contract tests: 23 passed.
+- Python compilation and JavaScript syntax checks are expected to be run against the updated project before release.

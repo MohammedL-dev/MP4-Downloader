@@ -62,6 +62,9 @@
   <symbol id="i-list" viewBox="0 0 24 24"><line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/></symbol>
   <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></symbol>
   <symbol id="i-library" viewBox="0 0 24 24"><path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/></symbol>
+  <symbol id="i-refresh-cw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+  <symbol id="i-flask-conical" viewBox="0 0 24 24"><path d="M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></symbol>
   <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
 
   <!-- WitAnime logo: the hand mark only; fills with currentColor so it follows the active color theme -->
@@ -77,7 +80,7 @@
       <button data-nav="queue" title="Queue" aria-label="Queue"><svg class="i"><use href="#i-list"/></svg><span class="t">Queue</span><i class="dot" id="queueDot" hidden></i></button>
       <button data-nav="watchlist" title="Watchlist" aria-label="Watchlist"><svg class="i"><use href="#i-bookmark"/></svg><span class="t">Watchlist</span><i class="dot" id="wlDot" hidden></i></button>
       <button data-nav="library" title="Library" aria-label="Library"><svg class="i"><use href="#i-library"/></svg><span class="t">Library</span></button>
-      <button data-nav="downloads" title="Downloads" aria-label="Downloads"><svg class="i"><use href="#i-download"/></svg><span class="t">Downloads</span><i class="dot" id="dlDot" hidden></i></button>
+      <button data-nav="downloads" title="Download Progress" aria-label="Download Progress"><svg class="i"><use href="#i-activity"/></svg><span class="t">Progress</span><i class="dot" id="dlDot" hidden></i></button>
       <button data-nav="history" title="History" aria-label="History"><svg class="i"><use href="#i-clock"/></svg><span class="t">History</span></button>
       <button data-nav="settings" title="Settings" aria-label="Settings"><svg class="i"><use href="#i-settings"/></svg><span class="t">Settings</span></button>
     </nav>
@@ -222,7 +225,7 @@
     </section>
 
     <!-- ===================== DOWNLOADS ===================== -->
-    <section class="view" id="view-downloads" aria-label="Downloads">
+    <section class="view" id="view-downloads" aria-label="Download Progress">
       <div class="scroll"><div class="page" id="dlPage"></div></div>
     </section>
 
@@ -462,22 +465,6 @@
     <button class="btn" type="button" id="wizBackBtn" style="display:none">Back</button>
     <button class="btn primary" type="button" id="wizNextBtn">Next &rarr;</button>
   </div>
-</div></dialog>
-
-<!-- Download history: details dialog -->
-<dialog id="historyDlg" aria-labelledby="histDlgTitle" aria-describedby="histDlgMeta"><div class="dlg hw-dlg">
-  <div class="hw-dlg-head">
-    <div class="hw-dlg-poster" id="histDlgPoster" aria-hidden="true"></div>
-    <div class="hw-dlg-info">
-      <h2 id="histDlgTitle">History</h2>
-      <p class="muted" id="histDlgMeta"></p>
-      <p class="small muted" id="histDlgDate"></p>
-      <div class="hw-dlg-actions" id="histDlgActions"></div>
-      <div id="histDlgConfirm" hidden></div>
-    </div>
-  </div>
-  <div id="histDlgList" class="hw-dlg-list"></div>
-  <div class="acts"><button class="btn" id="histDlgClose" type="button">Close</button></div>
 </div></dialog>
 
 <div id="toasts" aria-live="polite"></div>

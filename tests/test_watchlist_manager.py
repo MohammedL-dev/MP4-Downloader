@@ -37,6 +37,30 @@ class TestWatchlistManager(unittest.TestCase):
         self.assertEqual(shows[0]["title"], "Attack on Titan")
         self.assertEqual(shows[0]["known_episodes"], [1, 2, 3])
         self.assertEqual(shows[0]["last_episode"], "3")
+        self.assertFalse(shows[0]["has_new"])
+        self.assertEqual(shows[0]["url"], "https://witanime.site/anime/attack-on-titan")
+
+    def test_watchlist_add_accepts_ui_watch_url_and_exposes_notification_episodes(self):
+        show_id = self.wm.add_show({
+            "source": "wit",
+            "title": "Sample Anime",
+            "url": "https://witanime.site/watch/sample-anime/7",
+            "latest_episode": 7,
+        })
+        show = self.wm.get_show(show_id)
+        self.assertEqual(show["source_id"], "sample-anime")
+        self.assertEqual(show["known_episodes"], [str(n) for n in range(1, 8)])
+        self.assertEqual(show["url"], "https://witanime.site/anime/sample-anime")
+        conn = db.get_connection(self.db_path)
+        try:
+            conn.execute("UPDATE watchlist SET new_episodes_json = '[\"8\",\"9\"]' WHERE id = ?", (show_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        refreshed = self.wm.get_show(show_id)
+        self.assertTrue(refreshed["has_new"])
+        self.assertEqual(refreshed["new_episodes"], ["8", "9"])
+        self.assertEqual(refreshed["latest_episode"], "9")
 
     def test_remove_show(self):
         show_id = self.wm.add_show({
@@ -63,6 +87,10 @@ class TestWatchlistManager(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["new_count"], 2)
         self.assertEqual(res["new_episodes"], ["3", "4"])
+        self.assertTrue(res["has_new"])
+        show = self.wm.get_show(show_id)
+        self.assertEqual(show["new_episodes"], ["3", "4"])
+        self.assertTrue(show["has_new"])
 
         # Check that notifications table received a notification
         conn = db.get_connection(self.db_path)

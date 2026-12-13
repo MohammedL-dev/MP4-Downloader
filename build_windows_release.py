@@ -31,7 +31,7 @@ MAIN_NAME = "WitAnime Downloader.exe"
 # backup tools, old installers, local backups and user data are not copied.
 APP_SOURCE_FILES = (
     "app.py", "app_backend.py", "app_data.py", "cooldown.py", "db.py", "gui_index.py",
-    "index_core.py", "index_dl.py", "launcher.py", "library_manager.py", "mediaserver_client.py",
+    "index_core.py", "index_dl.py", "launcher.py", "library_manager.py", "library_metadata.py", "mediaserver_client.py",
     "profiles.py", "queue_manager.py", "security.py", "subtitle_manager.py", "tmdb_client.py",
     "tmdb_match.py", "unified_search.py", "updater.py", "watchlist_manager.py", "wit_search.py",
     "witanime_dl.py", "witanime_gui.py", "history_sync.py",

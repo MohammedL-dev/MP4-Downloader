@@ -96,20 +96,20 @@ const S = {
   idx: { phase: 'idle', cands: [], cand: null, show: null, scope: null, absolute: false, movie: false, versions: [], vid: null,
          eps: [], sel: new Set(), summary: null, hint: '', spec: '', specNote: '', last: null, error: '', total: 0,
          subLangs: [], selTouched: false, loadTok: 0,
-         tm: { phase: 'idle', q: '', results: [], ref: null, error: '', tok: 0, helperId: 0, skipped: [], problem: '', related: null, relatedLoading: false, collectionSelected: [], collectionOnly: false } },
+         tm: { phase: 'idle', q: '', results: [], animeResults: { tenrai: [], anilist: [], errors: [] }, catalogue: 'tmdb', ref: null, animeRef: null, error: '', tok: 0, helperId: 0, skipped: [], problem: '', related: null, relatedLoading: false, collectionSelected: [], collectionOnly: false } },
   wit: { phase: 'idle', query: '', results: [], total: null, error: '', anime: null, opening: null, tok: 0, eps: [], sel: new Set(), spec: '', specNote: null, hint: 'Examples: 1-12 or 1,3,5-8', last: null, url: '', selTouched: false, related: null, relatedLoading: false, relatedToken: 0 },
   audio: {}, helper: null, handledHelper: 0, cooldowns: {},
   job: null, jobStarted: null, logSeq: 0, logText: '', lastStart: null, unseen: null, openWhy: new Set(), prevStatus: null,
   smartProfile: null, updateInfo: null,
   queue: [], watchlist: [], library: [], libraryCat: 'all', librarySearch: '', libraryMissingOnly: false,
   libraryScanning: false, libraryScanError: '', libraryScanProgress: null, libraryAutoScanAttempted: false, libraryRequestId: 0, libraryScanned: false,
-  libraryInsights: new Map(), libraryInsightFailed: new Set(), libraryHistory: null, libraryPosters: null, libraryPosterMiss: new Set(), libraryEnrichRun: 0, libraryPosterRun: 0, libraryVisit: 0, libraryPosterBackoff: 0, activeLibraryItem: null,
-  libraryTitleId: null, libraryTitleData: null, libraryTitleView: { season: null, filter: 'all' }, libraryTitlePushed: false, libraryListScroll: 0,
+  libraryInsights: new Map(), libraryInsightFailed: new Set(), libraryHistory: null, libraryPosters: null, libraryPosterMiss: new Set(), libraryEnrichRun: 0, libraryPosterRun: 0, libraryVisit: 0, libraryPosterBackoff: 0, libraryMetadataRun: 0, libraryMetadataFailed: new Set(), activeLibraryItem: null,
+  libraryTitleId: null, libraryTitleData: null, libraryTitleView: { season: null, filter: 'all', tab: 'episodes' }, libraryTitlePushed: false, libraryListScroll: 0,
   downloadActionPending: false, downloadActionMode: '',
   saveStatus: { state: 'saved', message: 'Saved' }, saveSeq: 0,
   wizardValidationSeq: 0, wizardValidation: { pending: false, valid: false, path: '' },
   history: { downloadedKeys: new Set(), onDiskKeys: new Set(), batchSize: 7, loading: false, groups: [], search: '', sort: 'recent', src: 'all' },
-  watchlistFilter: 'all', watchlistLoaded: false, watchlistNote: '', watchlistError: '', watchlistTiming: null, watchlistDownloadTarget: null, histDlg: null,
+  watchlistFilter: 'all', watchlistLoaded: false, watchlistNote: '', watchlistError: '',
   subDiscovery: { phase: 'idle', found: false, languages: [], coverage: {}, selectedLangs: [], confirmed: false,
                   skipped: false, error: '', key: '', tok: 0 },
 };
@@ -229,7 +229,7 @@ function renderSource() {
   const q = $('#mainQuery');
   if (q) q.placeholder = S.source === 'wit'
     ? 'Type an anime title (e.g. Solo Leveling) or paste a link'
-    : 'Type a show or movie title (e.g. Breaking Bad) or paste a link';
+    : 'Title (e.g. Breaking Bad), or paste a link';
 }
 function setSource(src) {
   if (src !== 'wit' && src !== 'idx') return;
@@ -257,7 +257,11 @@ function resetShowData(src) {
     Object.assign(S.idx, { phase: 'idle', cands: [], cand: null, show: null, scope: null, versions: [], vid: null,
       eps: [], sel: new Set(), summary: null, spec: '', specNote: '', last: null, error: '', subLangs: [], selTouched: false });
     S.idx.tm.ref = null;
-    S.idx.tm.phase = S.idx.tm.results.length ? 'results' : 'idle';
+    S.idx.tm.animeRef = null;
+    const tm = S.idx.tm;
+    tm.phase = tm.catalogue === 'anime'
+      ? ((tm.animeResults.tenrai.length + tm.animeResults.anilist.length) ? 'results' : 'idle')
+      : (tm.results.length ? 'results' : 'idle');
   }
   S.history.downloadedKeys = new Set();
   S.history.onDiskKeys = new Set();
@@ -303,8 +307,10 @@ function updateMainSearchButton() {
       else if (W.phase === 'none') message = `No results found for ${W.query}`;
       else if (W.phase === 'failed') message = `Search failed: ${W.error}`;
     } else {
-      if (helperBusy || tm.phase === 'searching') message = 'Searching 111477 and TMDB';
-      else if (!tm.ref && tm.phase === 'results') message = `${tm.results.length} title results found`;
+      if (helperBusy || tm.phase === 'searching') message = tm.catalogue === 'anime' ? 'Searching Tenrai and AniList…' : 'Searching TMDB…';
+      else if (!tm.ref && tm.phase === 'results') message = tm.catalogue === 'anime'
+        ? `${(tm.animeResults.tenrai || []).length + (tm.animeResults.anilist || []).length} anime catalogue matches found`
+        : `${tm.results.length} title results found`;
       else if (tm.phase === 'none' || S.idx.phase === 'none') message = 'No matching titles found';
       else if (S.idx.phase === 'failed' || S.idx.error) message = `Search failed: ${S.idx.error}`;
     }
@@ -314,14 +320,25 @@ function updateMainSearchButton() {
 
 // ---------------------------------------------------------------------------------------- poster caching
 const imgCache = new Map();
+function posterKind(url) {
+  try {
+    const host = new URL(String(url || '')).hostname.toLowerCase();
+    if (host === 'image.tmdb.org') return 'tmdb';
+    if (host === 'witanime.site' || host.endsWith('.witanime.site')) return 'wit';
+    return 'direct';
+  } catch (_) { return 'direct'; }
+}
 async function loadPosters() {
   const imgs = $$('img[data-remote]'); let i = 0;
   const worker = async () => {
     while (i < imgs.length) {
       const img = imgs[i++], url = img.dataset.remote; img.removeAttribute('data-remote');
       if (!imgCache.has(url)) {
-        const r = await call(img.dataset.kind === 'tmdb' ? 'tmdb_image' : 'wit_image', url);
-        imgCache.set(url, r.ok ? r.data : url);
+        if (img.dataset.kind === 'direct') imgCache.set(url, url);
+        else {
+          const r = await call(img.dataset.kind === 'tmdb' ? 'tmdb_image' : 'wit_image', url);
+          imgCache.set(url, r.ok ? r.data : url);
+        }
       }
       if (img.isConnected) { img.onerror = () => img.remove(); img.src = imgCache.get(url); }
     }
@@ -395,6 +412,10 @@ function renderWitResults(box) {
   if (W.error && W.phase !== 'failed') setMainFb(W.error, 'warn');
   if (busy) {
     box.innerHTML = `<div class="panel loading"><span class="spinner lg"></span><div><div style="font-weight:600">Searching WitAnime...</div><div class="muted small">Looking for “${esc(W.query)}”</div></div></div>`;
+    return;
+  }
+  if (I.phase === 'finding') {
+    box.innerHTML = `<div class="panel loading"><span class="spinner lg"></span><div><div style="font-weight:600">Searching 111477...</div><div class="muted small">Matching “${esc(tm.q)}” against the selected title.</div></div></div>`;
     return;
   }
   if (W.phase === 'results') {
@@ -489,7 +510,7 @@ async function witPick(i) {
 }
 
 // ---------------------------------------------------------------------------------------- 111477: search
-const CATS = [['auto', 'Auto (all categories)'], ['tvs', 'TV series'], ['kdrama', 'Korean drama'], ['asiandrama', 'Asian drama'], ['movies', 'Movies'], ['misc', 'Other']];
+const CATS = [['auto', 'All categories'], ['anime', 'Anime'], ['tvs', 'TV series'], ['kdrama', 'Korean drama'], ['asiandrama', 'Asian drama'], ['movies', 'Movies'], ['misc', 'Other']];
 const tmdbMeta = c => `${c.year ? `<span class="meta-year">${icon('calendar', 'sm')}${esc(c.year)}</span>` : ''}${c.rating ? `<span class="rate meta-rating">${icon('star', 'sm')}${esc(c.rating)}</span>` : ''}`;
 function tmdbCardHtml(c, i) {
   return `<button class="acard" data-act="tmdbcard" data-i="${i}" aria-label="Select ${esc(c.title)}${c.year ? `, ${esc(c.year)}` : ''}, ${esc(c.type_label || c.media_type || 'title')}" title="${esc(c.title)}">
@@ -509,6 +530,24 @@ function tmdbSelectedHtml(c) {
       ${c.overview ? `<p class="syn" dir="auto">${esc(c.overview)}</p>` : ''}
     </div></div>`;
 }
+function animeCardHtml(c, provider, i) {
+  const meta = [c.year ? String(c.year) : '', c.episodes ? `${c.episodes} eps` : '', c.rating ? `★ ${c.rating}` : '']
+    .filter(Boolean).join(' · ');
+  return `<button type="button" class="acard" data-act="animecard" data-provider="${provider}" data-i="${i}" aria-label="Select ${esc(c.title)} from ${esc(c.source)}" title="${esc(c.title)}">
+    <span class="poster"><span class="ph">${icon('tv', 'xl')}</span>${c.poster ? `<img data-remote="${esc(c.poster)}" data-kind="direct" alt="">` : ''}<span class="badge">${esc(c.source)}</span></span>
+    <span class="ttl">${esc(c.title)}</span>${c.original_title && c.original_title !== c.title ? `<span class="orig" dir="auto">${esc(c.original_title)}</span>` : ''}
+    <span class="meta">${esc(meta || 'Anime')}</span>
+  </button>`;
+}
+function animeSelectedHtml(c) {
+  if (!c) return '';
+  const meta = [c.source, c.year || '', c.episodes ? `${c.episodes} episodes` : ''].filter(Boolean).join(' · ');
+  return `<div class="panel wit-sel" style="margin-bottom:12px">
+    <div class="poster sm">${icon('tv', 'xl')}${c.poster ? `<img data-remote="${esc(c.poster)}" data-kind="direct" alt="">` : ''}</div>
+    <div class="info"><div class="top"><div style="min-width:0"><div class="name">${esc(c.title)}</div>${c.original_title ? `<div class="muted small" dir="auto">${esc(c.original_title)}</div>` : ''}</div>
+      <button class="btn ghost sm" data-act="animechange">Change title</button></div><div class="muted small">${esc(meta)}</div></div>
+  </div>`;
+}
 const scoreCls = n => n >= 90 ? 'ok' : n >= 75 ? 'accent' : 'warn';
 function matchRowHtml(c, i, I) {
   const tmdb = !!I.tm.ref, sub = [c.how, c.files ? plural(c.files, 'file') : ''].filter(Boolean).join(' · ');
@@ -523,6 +562,9 @@ function renderIdxResults(box) {
   const I = S.idx, h = S.helper, tm = I.tm;
   const busy = !!(h && h.running && h.kind !== 'langs');
   if (I.error) setMainFb(I.error, 'warn');
+  if (I.phase === 'finding' && !busy) {
+    box.innerHTML = `<div class="panel loading"><span class="spinner lg"></span><div><div style="font-weight:600">Searching 111477…</div><div class="muted small">Checking for “${esc(tm.q)}”</div></div></div>`; return;
+  }
   if (busy) {
     const msg = h.robot_check ? 'A robot check needs you. Solve it in the browser window.' : (h.message || 'Working...');
     const title = h.kind === 'match' ? 'Looking for it on 111477...' : h.kind === 'find' ? 'Searching the site...' : 'Reading the list of episodes...';
@@ -530,21 +572,34 @@ function renderIdxResults(box) {
     return;
   }
   if (tm.phase === 'searching') {
-    box.innerHTML = `<div class="panel loading"><span class="spinner lg"></span><div><div style="font-weight:600">Searching TMDB...</div><div class="muted small">Looking for “${esc(tm.q)}”</div></div></div>`; return;
+    const providerText = tm.catalogue === 'anime' ? 'Searching Tenrai and AniList…' : 'Searching TMDB…';
+    box.innerHTML = `<div class="panel loading"><span class="spinner lg"></span><div><div style="font-weight:600">${providerText}</div><div class="muted small">Looking for “${esc(tm.q)}”</div></div></div>`; return;
   }
-  if (!tm.ref && tm.phase === 'results') {
+  if (!tm.ref && !tm.animeRef && tm.phase === 'results' && tm.catalogue === 'anime') {
+    const tenrai = tm.animeResults.tenrai || [], anilist = tm.animeResults.anilist || [];
+    const errors = (tm.animeResults.errors || []).map(esc).join(' · ');
+    box.innerHTML = `<div class="muted small" style="margin:0 2px 12px">Choose the correct anime match for “${esc(tm.q)}”. The two catalogues are shown separately.</div>
+      <section class="anime-catalogue"><h3>Tenrai / MyAnimeList <span class="muted small">${tenrai.length}</span></h3>${tenrai.length ? `<div class="acards tmdb">${tenrai.map((c, i) => animeCardHtml(c, 'tenrai', i)).join('')}</div>` : '<p class="muted small">No matches from Tenrai.</p>'}</section>
+      <section class="anime-catalogue"><h3>AniList <span class="muted small">${anilist.length}</span></h3>${anilist.length ? `<div class="acards tmdb">${anilist.map((c, i) => animeCardHtml(c, 'anilist', i)).join('')}</div>` : '<p class="muted small">No matches from AniList.</p>'}</section>
+      ${errors ? `<p class="muted small" role="status">Some catalogue results could not load: ${errors}</p>` : ''}
+      <div class="help" style="margin-top:12px">Not what you are looking for? <button class="linkbtn" data-act="idxclassic">Search 111477 folder names directly</button></div>`;
+    loadPosters(); return;
+  }
+  if (!tm.ref && !tm.animeRef && tm.phase === 'results') {
     box.innerHTML = `<div class="muted small" style="margin:0 2px 10px">${plural(tm.results.length, 'result')} for “${esc(tm.q)}”. Click the right one.</div><div class="acards tmdb">${tm.results.map(tmdbCardHtml).join('')}</div>
       <div class="help" style="margin-top:12px">Not what you are looking for? <button class="linkbtn" data-act="idxclassic">Search folder names for “${esc(tm.q)}” instead</button></div>`;
     loadPosters(); return;
   }
-  if (!tm.ref && tm.phase === 'none') {
-    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('search', 'lg')}</div><h3>No show found for “${esc(tm.q)}”</h3><p>Try fewer words or another spelling.</p><div style="margin-top:14px"><button class="btn" data-act="idxclassic">Search folder names</button></div></div>`; return;
+  if (!tm.ref && !tm.animeRef && tm.phase === 'none') {
+    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('search', 'lg')}</div><h3>No ${tm.catalogue === 'anime' ? 'anime title' : 'show or movie'} found for “${esc(tm.q)}”</h3><p>Try fewer words or another spelling.</p><div style="margin-top:14px"><button class="btn" data-act="idxclassic">Search folder names</button></div></div>`; return;
   }
-  if (!tm.ref && tm.phase === 'failed') {
-    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('alert', 'lg')}</div><h3>The TMDB search did not work</h3><p>${esc(tm.error)}</p><div style="margin-top:14px"><button class="btn" data-act="tmdbretry">${icon('rotate', 'sm')}Try again</button></div></div>`; return;
+  if (!tm.ref && !tm.animeRef && tm.phase === 'failed') {
+    const retryAction = tm.catalogue === 'anime' ? 'animeretry' : 'tmdbretry';
+    const providerName = tm.catalogue === 'anime' ? 'anime catalogue' : 'TMDB';
+    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('alert', 'lg')}</div><h3>The ${providerName} search did not work</h3><p>${esc(tm.error)}</p><div style="margin-top:14px"><button class="btn" data-act="${retryAction}">${icon('rotate', 'sm')}Try again</button></div></div>`; return;
   }
   if (I.phase === 'choose' && I.cands.length) {
-    const head = tm.ref ? tmdbSelectedHtml(tm.ref) : '';
+    const head = tm.ref ? tmdbSelectedHtml(tm.ref) : tm.animeRef ? animeSelectedHtml(tm.animeRef) : '';
     const skipped = tm.skipped && tm.skipped.length ? `<div class="muted small" style="margin:4px 2px 8px">Skipped: ${esc(tm.skipped.join(' · '))}</div>` : '';
     box.innerHTML = `${head}${skipped}<div class="muted small" style="margin:0 2px 8px">${plural(I.cands.length, 'match', 'matches')} found. Pick the right one:</div>
       <div class="panel results" id="candidateRadioGroup" role="radiogroup" aria-label="Matching show folders">${I.cands.map((c, i) => matchRowHtml(c, i, I)).join('')}</div>
@@ -553,7 +608,7 @@ function renderIdxResults(box) {
     return;
   }
   if (I.phase === 'none') {
-    const head = tm.ref ? tmdbSelectedHtml(tm.ref) : '';
+    const head = tm.ref ? tmdbSelectedHtml(tm.ref) : tm.animeRef ? animeSelectedHtml(tm.animeRef) : '';
     box.innerHTML = `${head}<div class="panel empty"><div class="ico">${icon('search', 'lg')}</div><h3>Nothing found</h3><p>No show with that name was found on 111477.</p>${tm.problem ? `<p class="muted small">${esc(tm.problem)}</p>` : ''}</div>`;
     if (head) loadPosters();
     return;
@@ -571,30 +626,62 @@ async function smartFind(forced) {
     S.idx.tm.tok++; S.idx.tm.ref = null; S.idx.tm.phase = 'idle';
     return startFind(q);
   }
+  if (String(S.st.idx_category || 'auto').toLowerCase() === 'anime') return animeSearch(q);
   return tmdbSearch(q);
 }
-async function startFind(forced) {
+async function startFind(forced, selectedAnime = null) {
   const q = typeof forced === 'string' ? forced.trim() : ($('#mainQuery').value || '').trim();
   if (!q) return;
   const I = S.idx;
+  I.tm.q = q;
+  I.tm.animeRef = selectedAnime || null;
+  if (selectedAnime) { I.tm.catalogue = 'anime'; I.tm.ref = null; }
+  else if (!I.tm.ref) I.tm.catalogue = 'tmdb';
   resetIdxChoice();
   I.error = ''; I.phase = 'finding';
   set({ idx_query: q }); renderMainResults();
   const r = await call('idx_find', q, S.st.idx_category || 'auto', S.st.browser || 'auto', !!S.st.show_browser);
-  if (!r.ok) { I.phase = 'idle'; I.error = r.error || 'Could not start the search.'; renderMainResults(); toast(I.error, 'err'); }
+  if (!r.ok) {
+    I.phase = 'idle'; I.error = r.error || 'Could not start the search.';
+    if (selectedAnime) { I.tm.animeRef = null; I.tm.phase = 'results'; }
+    renderMainResults(); toast(I.error, 'err');
+  }
   else { S.helper = { ...(S.helper || {}), running: true, kind: q.toLowerCase().startsWith('http') ? 'list' : 'find', message: 'Starting...' }; renderMainResults(); }
 }
 async function tmdbSearch(q) {
   const I = S.idx, tm = I.tm, tok = ++tm.tok;
   if (S.helper && S.helper.running && S.helper.kind === 'match') await call('idx_cancel');
   resetIdxChoice();
-  Object.assign(tm, { phase: 'searching', q, ref: null, results: [], error: '', skipped: [], problem: '' });
+  Object.assign(tm, { phase: 'searching', catalogue: 'tmdb', q, ref: null, animeRef: null, results: [], animeResults: { tenrai: [], anilist: [], errors: [] }, error: '', skipped: [], problem: '' });
   set({ idx_query: q }); renderMainResults();
   const r = await call('tmdb_search', q);
   if (tok !== tm.tok) return;
   if (!r.ok) { tm.phase = 'failed'; tm.error = r.error || 'Could not reach TMDB.'; }
   else { tm.results = r.results || []; tm.phase = tm.results.length ? 'results' : 'none'; }
   renderMainResults();
+}
+async function animeSearch(q) {
+  const I = S.idx, tm = I.tm, tok = ++tm.tok;
+  if (S.helper && S.helper.running && S.helper.kind === 'match') await call('idx_cancel');
+  resetIdxChoice();
+  Object.assign(tm, { phase: 'searching', catalogue: 'anime', q, ref: null, animeRef: null, results: [], animeResults: { tenrai: [], anilist: [], errors: [] }, error: '', skipped: [], problem: '' });
+  set({ idx_query: q, idx_category: 'anime' }); renderMainResults();
+  const r = await call('anime_search', q);
+  if (tok !== tm.tok) return;
+  if (!r || !r.ok) { tm.phase = 'failed'; tm.error = r && r.error || 'Could not reach the anime catalogues.'; }
+  else {
+    tm.animeResults = { tenrai: r.tenrai || [], anilist: r.anilist || [], errors: r.errors || [] };
+    const count = tm.animeResults.tenrai.length + tm.animeResults.anilist.length;
+    tm.phase = count ? 'results' : (tm.animeResults.errors.length ? 'failed' : 'none');
+    tm.error = tm.animeResults.errors.join(' · ');
+  }
+  renderMainResults();
+}
+async function animePick(provider, i) {
+  const matches = provider === 'tenrai' ? S.idx.tm.animeResults.tenrai : S.idx.tm.animeResults.anilist;
+  const card = matches && matches[i]; if (!card || !card.title) return;
+  const input = $('#mainQuery'); if (input) input.value = card.title;
+  return startFind(card.title, card);
 }
 async function tmdbPick(i) {
   const I = S.idx, tm = I.tm, c = tm.results[i]; if (!c) return;
@@ -656,7 +743,8 @@ function renderTmdbRelated() {
     }
     if (!items.length) { box.hidden = true; box.innerHTML = ''; return; }
     box.hidden = false;
-    box.innerHTML = `<section class="panel related-panel"><div class="related-head"><div><div class="related-kicker">${icon('sparkles','sm')} WITANIME PICKS</div><h3>You may also like</h3><p class="muted small">Recommendations for this anime, matched through TMDB. Choose one to search for it on WitAnime.</p></div><div class="related-arrows"><button class="btn icon sm" data-act="recscroll" data-track="witRecTrack" data-dir="-1" aria-label="Scroll recommendations left" title="Scroll left">${icon('chevron-left','sm')}</button><button class="btn icon sm" data-act="recscroll" data-track="witRecTrack" data-dir="1" aria-label="Scroll recommendations right" title="Scroll right">${icon('chevron-right','sm')}</button></div></div><div class="recommendation-track" id="witRecTrack" role="region" aria-label="WitAnime recommendations">${items.slice(0,4).map((m,i)=>`<article class="recommendation-card"><button class="recommendation-poster" data-act="witrecommendopen" data-i="${i}" aria-label="Search WitAnime for ${esc(m.title)}"><span class="poster-ph">${icon('tv','lg')}</span>${m.poster?`<img data-remote="${esc(m.poster)}" data-kind="tmdb" alt="Poster for ${esc(m.title)}">`:''}</button><b title="${esc(m.title)}">${esc(m.title)}</b><div class="meta">${m.year?`<span class="meta-year">${icon('calendar','sm')}${m.year}</span>`:''}${m.rating?`<span class="meta-rating">${icon('star','sm')}${m.rating}</span>`:''}</div><button class="btn ghost sm" data-act="witrecommendopen" data-i="${i}">Search on WitAnime</button></article>`).join('')}</div></section>`;
+    const matched = W.related.matched_title || W.anime.title;
+    box.innerHTML = `<section class="panel related-panel"><div class="related-head"><div><div class="related-kicker">${icon('sparkles','sm')} ANIME DATABASE PICKS</div><h3>You may also like</h3><p class="muted small">Recommendations for ${esc(matched)}, combining Tenrai / MyAnimeList community suggestions and AniList recommendations. Choose one to search on WitAnime.</p></div><div class="related-arrows"><button class="btn icon sm" data-act="recscroll" data-track="witRecTrack" data-dir="-1" aria-label="Scroll recommendations left" title="Scroll left">${icon('chevron-left','sm')}</button><button class="btn icon sm" data-act="recscroll" data-track="witRecTrack" data-dir="1" aria-label="Scroll recommendations right" title="Scroll right">${icon('chevron-right','sm')}</button></div></div><div class="recommendation-track" id="witRecTrack" role="region" aria-label="Anime recommendations">${items.slice(0,8).map((m,i)=>`<article class="recommendation-card"><button class="recommendation-poster" data-act="witrecommendopen" data-i="${i}" aria-label="Search WitAnime for ${esc(m.title)}"><span class="poster-ph">${icon('tv','lg')}</span>${m.poster?`<img data-remote="${esc(m.poster)}" data-kind="${posterKind(m.poster)}" alt="Poster for ${esc(m.title)}">`:''}</button><b title="${esc(m.title)}">${esc(m.title)}</b><div class="meta">${m.year?`<span class="meta-year">${icon('calendar','sm')}${m.year}</span>`:''}${m.rating?`<span class="meta-rating">${icon('star','sm')}${Number(m.rating).toFixed(1)}/10</span>`:''}${m.votes?`<span class="meta-year">${Number(m.votes)} votes</span>`:''}</div><span class="muted small">${esc(m.source || 'Anime database')}</span><button class="btn ghost sm" data-act="witrecommendopen" data-i="${i}">Search on WitAnime</button></article>`).join('')}</div></section>`;
     loadPosters();
     return;
   }
@@ -697,16 +785,18 @@ async function loadWitTmdbRecommendations(anime) {
   const token = (W.relatedToken || 0) + 1; W.relatedToken = token;
   W.related = null; W.relatedLoading = true; renderTmdbRelated();
   try {
-    const search = await call('tmdb_search', title);
+    const aliases = [anime.alt_title, anime.title_english].filter(Boolean);
+    const response = await call('anime_recommendations', title, aliases);
     if (token !== W.relatedToken || S.wit.anime !== anime) return;
-    if (!search || !search.ok) { W.relatedLoading = false; renderTmdbRelated(); return; }
-    const candidates = (search.results || []).filter(x => x.media_type === 'tv');
-    candidates.sort((a,b) => titleSimilarity(b.title, title) - titleSimilarity(a.title, title) || (b.popularity || 0) - (a.popularity || 0));
-    const best = candidates[0];
-    if (!best || titleSimilarity(best.title, title) < 0.48) { W.relatedLoading = false; renderTmdbRelated(); return; }
-    const response = await call('tmdb_related', 'tv', best.id, null);
-    if (token !== W.relatedToken || S.wit.anime !== anime) return;
-    W.related = response && response.ok ? { items: response.items || [], matchedTitle: best.title } : null;
+    const metadata = response && response.metadata || {};
+    if (metadata.poster_url) anime.poster = metadata.poster_url;
+    if (metadata.rating != null) anime.catalogueRating = Number(metadata.rating);
+    if (metadata.year) anime.catalogueYear = Number(metadata.year);
+    if (metadata.source) anime.catalogueRatingSource = metadata.source;
+    if (metadata.mal_id) anime.mal_id = Number(metadata.mal_id);
+    if (metadata.anilist_id) anime.anilist_id = Number(metadata.anilist_id);
+    if (metadata.poster_url || metadata.rating != null || metadata.year) renderSelectedShow();
+    W.related = response && response.ok && (response.items || []).length ? response : null;
   } catch (_) { W.related = null; }
   if (token === W.relatedToken) { W.relatedLoading = false; renderTmdbRelated(); }
 }
@@ -745,7 +835,7 @@ function renderSelectedShow() {
         <div class="show-header-pills">
           <span class="pill accent">WitAnime</span>
           ${a && a.type ? `<span class="pill">${esc(a.type)}</span>` : ''}${st ? `<span class="pill">${esc(st)}</span>` : ''}
-          ${a && a.info && a.info.year ? `<span class="pill meta-year">${icon('calendar','sm')}${esc(a.info.year)}</span>` : ''}${a && a.rating ? `<span class="pill meta-rating">${icon('star', 'sm')}${esc(a.rating)}</span>` : ''}
+          ${a && (a.catalogueYear || (a.info && a.info.year)) ? `<span class="pill meta-year">${icon('calendar','sm')}${esc(a.catalogueYear || a.info.year)}</span>` : ''}${a && a.catalogueRating != null ? `<span class="pill meta-rating" title="${esc(a.catalogueRatingSource || 'Anime database')} rating">${icon('star', 'sm')}${Number(a.catalogueRating).toFixed(1)}/10</span>` : (a && a.rating ? `<span class="pill meta-rating">${icon('star', 'sm')}${esc(a.rating)}</span>` : '')}
           ${a && a.count ? `<span class="pill">${plural(a.count, 'episode')}</span>` : ''}
           ${a ? (a.genres || []).slice(0, 5).map(g => `<span class="pill">${esc(g)}</span>`).join('') : ''}
         </div>
@@ -1568,11 +1658,10 @@ async function startDownload() {
   if (!btn || btn.disabled) return;
   S.downloadActionPending = true; S.downloadActionMode = 'start'; renderReview();
   try {
-    let r, src = S.source, queuedWatchlistKeys = [];
+    let r, src = S.source;
     if (src === 'wit') {
       const c = witCheck();
       const selArr = Array.from(S.wit.sel || []).sort((a, b) => a - b);
-      queuedWatchlistKeys = selArr.map(String);
       if (!selArr.length) { toast('Please select at least one episode to download.', 'err'); return; }
       const o = { url: c.url, mode: 'range', start: selArr[0], end: selArr[selArr.length - 1], episodes: selArr,
         quality: S.st.quality || 'FHD', allow_lower: S.st.allow_lower, servers: S.st.server_checks,
@@ -1608,11 +1697,10 @@ async function addToQueue() {
   if (!rd.ok) { toast(rd.text.replace(/<[^>]+>/g, ''), 'err'); return; }
   S.downloadActionPending = true; S.downloadActionMode = 'queue'; renderReview();
   try {
-    let r, src = S.source, queuedWatchlistKeys = [];
+    let r, src = S.source;
     if (src === 'wit') {
       const c = witCheck();
       const selArr = Array.from(S.wit.sel || []).sort((a, b) => a - b);
-      queuedWatchlistKeys = selArr.map(String);
       if (!selArr.length) { toast('Please select at least one episode to queue.', 'err'); return; }
       const o = { url: c.url, slug: (S.wit.anime && S.wit.anime.slug) || c.slug, mode: 'range',
         start: selArr[0], end: selArr[selArr.length - 1], episodes: selArr, quality: S.st.quality || 'FHD',
@@ -1629,17 +1717,6 @@ async function addToQueue() {
       r = await call('queue_add_idx', o);
     }
     if (!r || !r.ok) { toast((r && r.error) || 'Could not add to queue.', 'err'); return; }
-    const watchTarget = S.watchlistDownloadTarget;
-    const currentTitle = src === 'wit' ? witTitle() : (S.idx.show && S.idx.show.show) || '';
-    const normTitle = value => String(value || '').normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '');
-    if (watchTarget && watchTarget.source === src && queuedWatchlistKeys.length &&
-        normTitle(watchTarget.title) && normTitle(watchTarget.title) === normTitle(currentTitle)) {
-      const ack = await call('watchlist_clear_new', watchTarget.id, queuedWatchlistKeys);
-      if (ack && ack.ok) {
-        if (!ack.has_new) S.watchlistDownloadTarget = null;
-        await renderWatchlist();
-      }
-    }
     toast('Added to download queue!', 'ok', 3500);
     const q = await call('queue_list');
     if (q && q.ok) S.queue = q.items || [];
@@ -1739,7 +1816,7 @@ async function renderQueue() {
                   <div class="muted small" style="margin-top:2px">${prog}%</div>
                 </td>
                 <td data-label="Priority">
-                  <select class="select sm" data-act-change="qpriority" data-id="${item.id}" aria-label="Priority for ${esc(item.title)}" style="width:90px">
+                  <select class="select sm" data-act-change="qpriority" data-id="${item.id}" aria-label="Priority for ${esc(item.title)}" style="width:108px">
                     <option value="20" ${item.priority >= 20 ? 'selected' : ''}>High</option>
                     <option value="10" ${item.priority === 10 ? 'selected' : ''}>Normal</option>
                     <option value="0" ${item.priority <= 0 ? 'selected' : ''}>Low</option>
@@ -1822,15 +1899,21 @@ function findOnDownload(source, query) {
 function wlSorted(items) {
   return [...items].sort((a, b) => (b.has_new ? 1 : 0) - (a.has_new ? 1 : 0) || hwCollator.compare(a.title || '', b.title || ''));
 }
+function wlEpisodeText(values) {
+  const episodes = [...new Set((values || []).map(value => String(value).trim()).filter(Boolean))];
+  const numeric = episodes.map(value => /^\d+$/.test(value) ? Number(value) : null);
+  if (numeric.length && numeric.every(value => value != null)) return compressHistoryEpisodes(numeric);
+  return episodes.slice(0, 12).map(value => /^e\d+$/i.test(value) ? value.toUpperCase() : value).join(', ');
+}
 function wlCardHtml(item) {
-  const hasNew = !!item.has_new, checked = relTimeParts(item.last_checked);
-  const poster = item.poster_url ? `<img data-remote="${esc(item.poster_url)}" data-kind="${String(item.poster_url).includes('image.tmdb.org') ? 'tmdb' : 'wit'}" alt="">` : '';
+  const hasNew = !!item.has_new, checked = relTimeParts(item.last_checked), newText = wlEpisodeText(item.new_episodes);
+  const poster = item.poster_url ? `<img data-remote="${esc(item.poster_url)}" data-kind="${posterKind(item.poster_url)}" alt="">` : '';
   return `
     <article class="media-card wl-card${hasNew ? ' has-new' : ''}" data-id="${esc(item.id)}">
       <div class="poster"><span class="ph">${icon(item.source === 'wit' ? 'play' : 'tv', 'xl')}</span>${poster}<span class="badge">${esc(srcName(item.source))}</span></div>
       <div class="content">
         <div class="title" title="${esc(item.title)}">${esc(item.title)}</div>
-        ${hasNew ? `<span class="pill ok wl-new">${icon('circle-check', 'sm')}New episodes</span>` : ''}
+        ${hasNew ? `<span class="pill ok wl-new">${icon('circle-check', 'sm')}New: ${esc(newText || `${item.new_episodes.length} episode${item.new_episodes.length === 1 ? '' : 's'}`)}</span>` : ''}
         <div class="muted small">${item.latest_episode ? `Latest known: Episode ${esc(item.latest_episode)}` : 'No episodes found yet'}</div>
         <div class="muted small" ${checked ? `title="${esc(checked.full)}"` : ''}>${checked ? `Checked ${esc(checked.text)}` : 'Not checked yet'}</div>
         <label class="watchlist-auto-label"><span class="small">Auto-Queue<span class="muted"> new episodes</span></span><span class="switch sm"><input type="checkbox" data-act-change="wlautoqueue" data-id="${esc(item.id)}" data-key="auto-${esc(item.id)}" aria-label="Automatically queue new episodes of ${esc(item.title)}" ${item.auto_queue ? 'checked' : ''}><span class="track"></span></span></label>
@@ -1850,10 +1933,6 @@ function wlPaint() {
   if (S.watchlistFilter === 'new' && !newCount) S.watchlistFilter = 'all';
   const items = wlSorted(S.watchlistFilter === 'new' ? all.filter(x => x.has_new) : all);
   const status = all.length ? `${plural(all.length, 'show')} · ${newCount ? `${newCount} with new episodes` : 'no new episodes'}${S.watchlistNote ? ` · ${S.watchlistNote}` : ''}` : '';
-  const timing = S.watchlistTiming;
-  const autoCheckNote = timing && timing.background_checking
-    ? `Background checks run every ${Math.max(1, Math.round((Number(timing.check_interval_sec) || 1800) / 60))} minutes for shows with Auto-Check enabled.`
-    : 'Background checks are currently paused.';
   let content;
   if (!all.length) {
     content = `<div class="panel empty"><div class="ico">${icon('bookmark', 'lg')}</div><h3>You’re not following any shows yet</h3><p>Open a show on the Download screen and choose Watchlist. Then you can check it for new episodes here.</p><div class="hw-empty-actions"><button class="btn primary" type="button" data-act="nav" data-to="new">${icon('search', 'sm')}Find a Show</button></div></div>`;
@@ -1865,7 +1944,7 @@ function wlPaint() {
       <div class="hw-head-row">
         <div>
           <h1 tabindex="-1">Watchlist</h1>
-          <p class="muted">Shows you follow. Check for new episodes, or turn on Auto-Queue to add them to your download queue automatically. ${esc(autoCheckNote)}</p>
+          <p class="muted">Shows you follow. Check for new episodes, or turn on Auto-Queue to add them to your download queue automatically.</p>
         </div>
         ${all.length ? `<button class="btn primary sm" type="button" data-act="wlcheckall" data-key="checkall">${icon('rotate', 'sm')}Check All</button>` : ''}
       </div>
@@ -1885,7 +1964,7 @@ async function renderWatchlist() {
   const box = $('#watchlistPage'); if (!box) return;
   if (!S.watchlistLoaded) box.innerHTML = `<header class="page-head"><h1>Watchlist</h1></header><div class="panel loading"><span class="spinner"></span><span class="muted small">Loading your watchlist…</span></div>`;
   const r = await call('watchlist_list');
-  if (r && r.ok) { S.watchlist = r.items || []; S.watchlistTiming = { background_checking: !!r.background_checking, check_interval_sec: Number(r.check_interval_sec) || 1800 }; S.watchlistError = ''; S.watchlistLoaded = true; }
+  if (r && r.ok) { S.watchlist = r.items || []; S.watchlistError = ''; S.watchlistLoaded = true; }
   else if (S.watchlistLoaded) S.watchlistError = (r && r.error) || 'The request failed.';
   else {
     box.innerHTML = `<header class="page-head"><h1>Watchlist</h1></header><div class="panel empty" role="alert"><div class="ico">${icon('alert', 'lg')}</div><h3>Could not load your watchlist</h3><p>${esc((r && r.error) || 'The request failed. Your saved shows have not been changed.')}</p><div class="hw-empty-actions"><button class="btn" type="button" data-act="wlretry">Try Again</button></div></div>`;
@@ -1907,6 +1986,39 @@ const libCategoryLabel = c => LIB_CATEGORY_LABELS[String(c || '').toLowerCase()]
 const libIsMovie = item => /^movies?$/i.test(String((item && item.category) || ''));
 const libItemById = id => (S.library || []).find(x => String(x.id) === String(id));
 const libCleanTitle = t => String(t || '').replace(/\[[^\]]*\]/g, ' ').replace(/\(\s*(?:19|20)\d{2}\s*\)/g, ' ').replace(/\s+/g, ' ').trim();
+// Provider episode titles sometimes contain HTML entities (e.g. &#x34;) and
+// repeat the parent series title. Decode entities before escaping for HTML,
+// then remove only a confidently matching leading series-title prefix.
+function libDecodeEpisodeEntities(value) {
+  return String(value || '').replace(/&#(?:x([0-9a-f]{1,6})|(\d{1,7}));?/gi, (match, hex, dec) => {
+    const code = Number.parseInt(hex || dec, hex ? 16 : 10);
+    return Number.isFinite(code) && code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)
+      ? String.fromCodePoint(code) : match;
+  }).replace(/&amp;/gi, '&').replace(/&quot;/gi, '\"').replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&nbsp;/gi, ' ').replace(/&apos;/gi, "'").replace(/&ndash;/gi, '–').replace(/&mdash;/gi, '—').replace(/&rsquo;/gi, '’').replace(/&lsquo;/gi, '‘').replace(/&rdquo;/gi, '”').replace(/&ldquo;/gi, '“');
+}
+function libEpisodeTitle(name, item) {
+  let title = libDecodeEpisodeEntities(name).replace(/\s+/g, ' ').trim();
+  if (!title) return '';
+  const aliases = [item && item.title, item && item.original_title, item && item.tmdb_title,
+    item && item.anime_title, item && item.metadata_title, item && item.name].filter(Boolean);
+  const normalize = value => String(value || '').toLocaleLowerCase().normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '');
+  const titleKey = normalize(title);
+  for (const alias of aliases) {
+    const aliasKey = normalize(alias);
+    if (aliasKey.length < 4 || !titleKey.startsWith(aliasKey) || titleKey.length <= aliasKey.length) continue;
+    // Locate the original-text boundary corresponding to the normalized alias.
+    let boundary = 0, key = '';
+    while (boundary < title.length && key.length < aliasKey.length) {
+      key = normalize(title.slice(0, ++boundary));
+    }
+    if (key !== aliasKey) continue;
+    const remainder = title.slice(boundary).replace(/^[\s:：|–—~·•-]+/, '').trim();
+    if (remainder && normalize(remainder).length >= 2) { title = remainder; break; }
+  }
+  return title.replace(/^[\s:：|–—-]+|[\s:：|–—-]+$/g, '').trim();
+}
 const libInsightKey = item => `${item.id}:${item.episode_count}:${item.missing_count}`;
 const libGapCount = item => Number(item.missing_count) || 0;
 const libBySE = (a, b) => a.season - b.season || a.episode - b.episode;
@@ -1928,6 +2040,8 @@ function startLibraryVisit() {
 function resetLibraryCaches() {
   S.libraryInsights = new Map();
   S.libraryInsightFailed = new Set();
+  S.libraryMetadataFailed = new Set();
+  ++S.libraryMetadataRun;
   S.libraryHistory = null;
   ++S.libraryEnrichRun;
   ++S.libraryPosterRun;
@@ -1961,18 +2075,20 @@ function libHistoryHas(group, season, episode) {
 function libAnalyze(item, episodes, groups) {
   const rows = (episodes || []).map(e => ({
     season: Number(e.season_number) || 0, episode: Number(e.episode_number) || 0,
-    missing: !!e.is_missing, downloadState: e.download_state || '', name: e.file_name || '', path: e.file_path || '',
+    missing: !!e.is_missing, future: !!e.is_future,
+    name: libEpisodeTitle(e.episode_title || e.file_name || '', item), fileName: e.file_name || '', path: e.file_path || '',
+    episodeId: e.id == null ? null : Number(e.id), airDate: e.air_date || '',
+    rating: e.rating == null ? null : Number(e.rating),
+    ratingScale: Number(e.rating_scale) || 10,
+    seasonRating: e.season_rating == null ? null : Number(e.season_rating),
   }));
   const have = rows.filter(r => !r.missing).sort(libBySE);
-  const gaps = rows.filter(r => r.missing).sort(libBySE);
+  const gaps = rows.filter(r => r.missing && !r.future).sort(libBySE);
+  const upcoming = rows.filter(r => r.missing && r.future).sort(libBySE);
   const match = libHistoryMatch(item, groups);
   const earlier = [], fresh = [], unknown = [];
-  for (const g of gaps) {
-    if (g.downloadState === 'downloaded_before') earlier.push(g);
-    else if (g.downloadState === 'not_downloaded') fresh.push(g);
-    else (!match ? unknown : libHistoryHas(match, g.season, g.episode) ? earlier : fresh).push(g);
-  }
-  return { have, gaps, earlier, fresh, unknown, matched: !!match };
+  for (const g of gaps) (!match ? unknown : libHistoryHas(match, g.season, g.episode) ? earlier : fresh).push(g);
+  return { have, gaps, upcoming, earlier, fresh, unknown, matched: !!match };
 }
 function libRangeText(rows, multiSeason) {
   const bySeason = new Map();
@@ -1983,17 +2099,18 @@ function libRangeText(rows, multiSeason) {
 
 // ---- what each card says --------------------------------------------------------------------------------------
 const LIB_TIPS = {
-  fresh: 'No file here and no record in your download history.',
+  fresh: 'No file here and no record in your download history. This episode is expected to be available.',
   earlier: 'Recorded in your download history, but no longer saved on this computer.',
   unknown: 'No file found. These could not be checked against your download history.',
 };
 const libChip = (cls, ic, text, tip) => `<span class="pill ${cls}"${tip ? ` title="${esc(tip)}"` : ''}>${icon(ic, 'sm')}${esc(text)}</span>`;
 function libChipsHtml(ins) {
-  if (!ins.gaps.length) return libChip('ok', 'circle-check', 'No gaps');
+  if (!ins.gaps.length) return ins.upcoming.length ? libChip('', 'calendar-clock', `${ins.upcoming.length} upcoming`, 'These episodes have future release dates.') : libChip('ok', 'circle-check', 'No gaps');
   return [
     ins.fresh.length ? libChip('warn', 'alert', `${ins.fresh.length} not downloaded`, LIB_TIPS.fresh) : '',
     ins.earlier.length ? libChip('', 'clock', `${ins.earlier.length} downloaded earlier`, LIB_TIPS.earlier) : '',
     ins.unknown.length ? libChip('', 'circle', `${ins.unknown.length} not on disk`, LIB_TIPS.unknown) : '',
+    ins.upcoming.length ? libChip('', 'calendar-clock', `${ins.upcoming.length} upcoming`, 'These episodes have future release dates.') : '',
   ].join('');
 }
 function libStatusHtml(item) {
@@ -2019,7 +2136,9 @@ function libNeedsAttention(item) {
   return libGapCount(item) > 0;
 }
 function libVisibleItems() {
-  return S.libraryMissingOnly ? (S.library || []).filter(libNeedsAttention) : (S.library || []);
+  let items = S.library || [];
+  if (S.libraryCat && S.libraryCat !== 'all') items = items.filter(item => String(item.category || '').toLowerCase() === S.libraryCat);
+  return S.libraryMissingOnly ? items.filter(libNeedsAttention) : items;
 }
 function refreshLibraryCard(item) {
   const card = $(`#libResults [data-lib-card="${CSS.escape(String(item.id))}"]`);
@@ -2032,7 +2151,7 @@ function refreshLibraryCard(item) {
 // ---- background: classify gaps for titles that have them -------------------------------------------------------
 async function enrichLibraryInsights(items) {
   const run = ++S.libraryEnrichRun;
-  const todo = items.filter(x => { if (libIsMovie(x) || libGapCount(x) <= 0 || S.libraryInsightFailed.has(libInsightKey(x))) return false; const have = S.libraryInsights.get(libInsightKey(x)); return !have || have.visit !== S.libraryVisit; });
+  const todo = items.filter(x => { if (libIsMovie(x) || String(x.category || '').toLowerCase() === 'anime' || libGapCount(x) <= 0 || S.libraryInsightFailed.has(libInsightKey(x))) return false; const have = S.libraryInsights.get(libInsightKey(x)); return !have || have.visit !== S.libraryVisit; });
   if (!todo.length) return;
   const groups = await loadLibraryHistory();
   let next = 0;
@@ -2054,8 +2173,8 @@ async function enrichLibraryInsights(items) {
 }
 
 // ---- posters ---------------------------------------------------------------------------------------------------
-// Poster priority: the persisted Library poster, then Download History, then TMDB title search.
-// Newly resolved posters are stored in both the Library database and the local UI cache.
+// Prefer the poster persisted by Library metadata, then a poster from Download History,
+// then a TMDB search as a fallback. The fallback is cached locally for the current device.
 const LIB_POSTER_STORE = 'witanime.library.posters.v1';
 const libPosterKey = item => `${libIsMovie(item) ? 'm' : 's'}|${normalizeRecommendationTitle(libCleanTitle(item.title))}`;
 function libPosters() {
@@ -2069,8 +2188,8 @@ function libPosters() {
 const saveLibraryPosters = debounce(() => {
   try { localStorage.setItem(LIB_POSTER_STORE, JSON.stringify(Object.fromEntries([...libPosters()].slice(-400)))); } catch { /* best effort */ }
 }, 800);
-const libPosterUrl = item => item.poster_url || libPosters().get(libPosterKey(item)) || '';
-const libPosterImg = url => `<img data-remote="${esc(url)}" data-kind="${String(url).includes('image.tmdb.org') ? 'tmdb' : 'wit'}" alt="" width="200" height="300">`;
+const libPosterUrl = item => String(item.category || '').toLowerCase() === 'anime' ? (item.poster_url || '') : (item.poster_url || libPosters().get(libPosterKey(item)) || '');
+const libPosterImg = url => `<img data-remote="${esc(url)}" data-kind="${posterKind(url)}" alt="" width="200" height="300">`;
 function paintLibraryPoster(item) {
   const url = libPosterUrl(item);
   if (!url) return;
@@ -2082,14 +2201,11 @@ function paintLibraryPoster(item) {
 }
 async function resolveLibraryPosters(items) {
   const run = ++S.libraryPosterRun;
-  const todo = items.filter(x => !libPosterUrl(x) && !S.libraryPosterMiss.has(libPosterKey(x)));
+  const todo = items.filter(x => !x.is_demo && String(x.category || '').toLowerCase() !== 'anime' && !libPosterUrl(x) && !S.libraryPosterMiss.has(libPosterKey(x)));
   if (!todo.length) return;
   const groups = await loadLibraryHistory();
   if (run !== S.libraryPosterRun) return;
-  const keep = (item, url) => {
-    libPosters().set(libPosterKey(item), url); saveLibraryPosters(); paintLibraryPoster(item);
-    if (!String(item.id).startsWith('history:')) call('library_set_poster', item.id, url);
-  };
+  const keep = (item, url) => { libPosters().set(libPosterKey(item), url); saveLibraryPosters(); paintLibraryPoster(item); };
   for (const item of todo) {
     const g = libHistoryMatch(item, groups);
     if (g && g.poster_url) keep(item, g.poster_url);
@@ -2125,9 +2241,11 @@ function ensureLibraryShell() {
             <h1>Media Library</h1>
             <p class="muted">Shows and movies saved in your download folders. Scanning never changes or deletes your files.</p>
           </div>
-          <button class="btn primary sm" id="libScanBtn" type="button" data-act="libscan">
-            ${icon('rotate', 'sm')}Rescan Folders
-          </button>
+          <div class="lib-head-actions">
+            <button class="btn primary sm" id="libScanBtn" type="button" data-act="libscan">
+              ${icon('rotate', 'sm')}Rescan Folders
+            </button>
+          </div>
         </div>
         <div class="lib-toolbar">
           <div class="pills-row" id="libPills" role="group" aria-label="Filter library by category">
@@ -2248,13 +2366,12 @@ async function renderLibrary(requestId = null) {
   ensureLibraryShell();
   const token = requestId == null ? ++S.libraryRequestId : requestId;
   const query = S.librarySearch || '';
-  const category = S.libraryCat || 'all';
   updateLibraryToolbar();
   const results = $('#libResults');
   if (!results) return;
   results.setAttribute('aria-busy', 'true');
   if (!results.children.length) results.innerHTML = S.libraryScanning ? libEmptyHtml() : libLoadingPanel('Loading your library…');
-  const r = await call('library_list', category, query.trim());
+  const r = await call('library_list', 'all', query.trim());
   if (token !== S.libraryRequestId) return;
   results.setAttribute('aria-busy', 'false');
   if (!r || r.ok !== true) {
@@ -2277,6 +2394,40 @@ async function renderLibrary(requestId = null) {
   updateLibraryCount();
   enrichLibraryInsights(S.library);
   resolveLibraryPosters(S.library);
+  enrichLibraryMetadata(S.library);
+}
+async function enrichLibraryMetadata(items) {
+  const run = ++S.libraryMetadataRun;
+  const now = Date.now() / 1000;
+  const todo = (items || []).filter(item => {
+    if (libIsMovie(item) || item.is_demo || S.libraryMetadataFailed.has(String(item.id))) return false;
+    const checked = Number(item.metadata_checked_at) || 0;
+    const interval = Number(item.tmdb_id) ? 30 * 86400 : 7 * 86400;
+    return now - checked > interval;
+  });
+  if (!todo.length) return;
+  let next = 0, changed = false;
+  const worker = async () => {
+    while (next < todo.length && run === S.libraryMetadataRun) {
+      const item = todo[next++];
+      const before = `${item.category}:${item.tmdb_id || ''}:${item.poster_url || ''}`;
+      const r = await call('library_enrich_metadata', item.id, false);
+      if (run !== S.libraryMetadataRun) return;
+      if (r && r.ok && r.item) {
+        Object.assign(item, r.item);
+        if (S.activeLibraryItem && String(S.activeLibraryItem.id) === String(item.id)) Object.assign(S.activeLibraryItem, r.item);
+        if (before !== `${item.category}:${item.tmdb_id || ''}:${item.poster_url || ''}`) changed = true;
+      } else if (r && r.code === 'no_credentials') {
+        S.libraryMetadataFailed.add(String(item.id));
+      }
+    }
+  };
+  await Promise.all([worker(), worker()]);
+  if (changed && run === S.libraryMetadataRun && S.screen === 'library' && !libInTitle()) {
+    renderLibraryCards(libVisibleItems());
+    updateLibraryCount();
+    resolveLibraryPosters(S.library);
+  }
 }
 async function runLibraryScan(silent = false) {
   if (S.libraryScanning) return;
@@ -2358,16 +2509,15 @@ function libPushTitleEntry(id) {
     S.libraryTitlePushed = true;
   } catch { /* history is best effort; the Library link on the page still goes back */ }
 }
-function openLibraryTitle(itemId, fromHistory = false, fallbackItem = null) {
-  let item = fallbackItem || libItemById(itemId) || (S.activeLibraryItem && String(S.activeLibraryItem.id) === String(itemId) ? S.activeLibraryItem : null); // History may open a title not yet scanned into Library
+function openLibraryTitle(itemId, fromHistory = false, historyOrigin = false) {
+  const item = libItemById(itemId) || (S.activeLibraryItem && String(S.activeLibraryItem.id) === String(itemId) ? S.activeLibraryItem : null); // the list may have been filtered since
   if (!item) return;
-  const cached = libItemById(itemId);
-  if (fallbackItem && cached) { Object.assign(cached, fallbackItem); item = cached; }
+  if (!fromHistory) item.historyOrigin = !!historyOrigin;
   S.activeLibraryItem = item;
   S.libraryTitleId = item.id;
   ++libNavSeq;
   S.libraryTitleData = null;
-  S.libraryTitleView = { season: null, filter: 'all' };
+  S.libraryTitleView = { season: null, filter: 'all', tab: 'episodes' };
   if (!fromHistory) libPushTitleEntry(item.id);
   $('#libTitlePage').innerHTML = libTitleShellHtml(item);
   libShowPane(true);
@@ -2403,7 +2553,13 @@ window.addEventListener('popstate', e => {
   S.libraryTitlePushed = !!id; // the current history entry is a title entry or it is not
   if (S.screen !== 'library') return;
   if (id) { if (String(S.libraryTitleId) !== String(id)) openLibraryTitle(id, true); }
-  else leaveLibraryTitle(true);
+  else {
+    const cameFromHistory = !!(S.activeLibraryItem && S.activeLibraryItem.historyOrigin);
+    leaveLibraryTitle(true);
+    // A History detail page is hosted inside Library. Browser Back must return
+    // to History, not strand the user on the Library list.
+    if (cameFromHistory) go('history');
+  }
 });
 
 function libTitleShellHtml(item) {
@@ -2411,7 +2567,7 @@ function libTitleShellHtml(item) {
   return `
     <nav class="lt-crumbs" aria-label="Breadcrumb">
       <ol>
-        <li><a class="lt-back" href="#library" data-act="libback">${icon('chevron-left', 'sm')}Library</a></li>
+        <li><a class="lt-back" href="${item.historyOrigin ? '#history' : '#library'}" data-act="${item.historyOrigin ? 'histback' : 'libback'}">${icon('chevron-left', 'sm')}${item.historyOrigin ? 'History' : 'Library'}</a></li>
         <li aria-current="page" title="${esc(item.title)}">${esc(item.title)}</li>
       </ol>
     </nav>
@@ -2424,50 +2580,152 @@ function libTitleShellHtml(item) {
         <p class="lt-meta" id="ltMeta"></p>
         <div class="lt-chips" id="ltChips"></div>
         <div class="lt-actions" id="ltActions"></div>
-        ${item.path && !item.history_only ? `<dl class="lt-where"><dt>Location</dt><dd>${esc(item.path)}</dd></dl>` : ''}
+        ${item.path ? `<dl class="lt-where"><dt>Location</dt><dd>${esc(item.path)}</dd></dl>` : ''}
       </div>
     </header>
     <div id="ltBody" aria-busy="true"></div>`;
 }
 // Everything in the hero that depends on what was found on disk. `ins` is the gap analysis (series), `files` the movie files.
+function libRatingText(value, scale = 10) {
+  if (S.st.show_ratings === false || value == null || !Number.isFinite(Number(value)) || Number(value) <= 0) return '';
+  const denominator = Number(scale) === 5 ? 5 : 10;
+  const source = denominator === 5 ? 'Tenrai / MyAnimeList episode poll score' : 'Anime/show rating';
+  return `<span class="lt-rating" title="${source} out of ${denominator}">★ ${Number(value).toFixed(1)}<small>/${denominator}</small></span>`;
+}
 function libPaintTitleHead(item, ins, files) {
   const movie = libIsMovie(item);
   const bits = [libCategoryLabel(item.category)];
+  const rating = libRatingText(item.rating);
+  if (rating) bits.push(rating);
   if (movie) { if (files) bits.push(files.length ? `${plural(files.length, 'file')} on disk` : 'No file on disk'); }
   else {
     bits.push(plural(Number(item.season_count) || 1, 'season'));
     if (ins) bits.push(`${plural(ins.have.length, 'episode')} on disk`);
   }
-  $('#ltMeta').textContent = bits.join(' · ');
+  $('#ltMeta').innerHTML = bits.join(' · ');
   $('#ltChips').innerHTML = ins ? libChipsHtml(ins) : libStatusHtml(item);
   const hasGaps = ins ? ins.gaps.length > 0 : libGapCount(item) > 0;
   const first = movie && files && files[0];
   $('#ltActions').innerHTML = [
     first ? `<button class="btn primary" type="button" data-act="playfile" data-path="${esc(first.file_path)}" aria-label="Play ${esc(item.title)}">${icon('play', 'sm')}Play</button>` : '',
     `<button class="btn${!first && hasGaps ? ' primary' : ''}" type="button" data-act="libsearchdl">${icon('search', 'sm')}Search in Download</button>`,
-    item.path && !item.history_only ? `<button class="btn" type="button" data-act="libopenfolder" aria-label="Open the folder for ${esc(item.title)}">${icon('folder-open', 'sm')}Open Folder</button>` : '',
-    item.history_source && item.history_show_id && !item.history_removed
-      ? `<button class="btn danger" type="button" data-act="libhistoryremove">${icon('trash-2', 'sm')}Remove from History</button>` : '',
+    item.path ? `<button class="btn" type="button" data-act="libopenfolder" aria-label="Open the folder for ${esc(item.title)}">${icon('folder-open', 'sm')}Open Folder</button>` : '',
+    !item.historyOnly ? `<label class="sr-only" for="ltCategory">Category for ${esc(item.title)}</label><select id="ltCategory" class="select sm" data-act-change="libcategory" data-id="${esc(item.id)}" aria-label="Category for ${esc(item.title)}"><option value="auto" ${item.category_override ? '' : 'selected'}>Automatic</option><option value="anime" ${item.category === 'anime' && item.category_override ? 'selected' : ''}>Anime</option><option value="tv" ${item.category === 'tv' && item.category_override ? 'selected' : ''}>TV</option><option value="movie" ${item.category === 'movie' && item.category_override ? 'selected' : ''}>Movie</option></select>` : '',
+    item.historyGroup ? `<button class="btn ghost danger" type="button" data-act="libhistoryremove">${icon('trash-2', 'sm')}Remove from History</button>` : '',
   ].join('');
 }
 
 const libTitleSkeletonHtml = () => `<div class="lt-section" aria-hidden="true"><div class="lt-skel"><div class="lt-skel-head"></div>${'<div class="lt-skel-row"></div>'.repeat(6)}</div></div><p class="sr-only" role="status">Loading episodes…</p>`;
 const libTitleErrorHtml = (item, r) => `<div class="lt-section"><div class="lib-error" role="alert">${icon('alert')}<div><b>Could not load this title’s episodes.</b><div class="muted small">${esc((r && r.error) || 'The request failed. Your files have not been changed.')}</div></div><button class="btn sm" type="button" data-act="libtitleretry">Try Again</button></div></div>`;
 
+function renderHistoryOnlyTitle(item, group, loadedEpisodes = null) {
+  const episodes = loadedEpisodes || [];
+  if (!loadedEpisodes) {
+    for (const [season, values] of group.episodeBySeason.entries()) {
+      for (const episode of values) episodes.push({ season_number: season, episode_number: episode, is_missing: true, is_future: false, episode_title: '' });
+    }
+  }
+  if (libIsMovie(item)) {
+    libPaintTitleHead(item, null, []);
+    $('#ltBody').setAttribute('aria-busy', 'false');
+    $('#ltBody').innerHTML = '<section class="lt-section"><p class="muted lt-none">This movie is recorded in your download history. The history record is available here; removing it will not delete any video file.</p></section>';
+    return;
+  }
+  const ins = libAnalyze(item, episodes, [group]);
+  const kindOf = new Map();
+  ins.fresh.forEach(g => kindOf.set(g, 'fresh'));
+  ins.earlier.forEach(g => kindOf.set(g, 'earlier'));
+  ins.unknown.forEach(g => kindOf.set(g, 'unknown'));
+  const rows = ins.gaps.map(g => ({ ...g, kind: kindOf.get(g) || 'unknown' })).sort(libBySE);
+  const seasons = [...new Set(rows.map(x => x.season))].sort((a, b) => (a === 0) - (b === 0) || a - b);
+  const v = S.libraryTitleView;
+  if (v.season == null || !seasons.includes(v.season)) v.season = seasons[0] ?? null;
+  S.libraryTitleData = { ins, rows, seasons, multi: seasons.length > 1 || (String(item.category || '').toLowerCase() === 'anime' && Number(item.season_count) > 1) };
+  libPaintTitleHead(item, ins, null);
+  $('#ltBody').setAttribute('aria-busy', 'false');
+  $('#ltBody').innerHTML = libTitleBodyHtml(item, S.libraryTitleData);
+  libRenderTitleList();
+}
+
+async function openHistoryTitleInLibrary(group) {
+  // History details deliberately reuse the Library's full title page. Clear
+  // Library-only filters first so a matched title is never hidden by an old filter.
+  S.libraryCat = 'all'; S.librarySearch = ''; S.libraryMissingOnly = false;
+  S.libraryTitlePushed = false;
+  go('library'); // ensures the shared Library page shell and detail pane exist
+  const requestId = ++S.libraryRequestId; // ignore the list request started by go()
+  const result = await call('library_list', 'all', '');
+  if (requestId !== S.libraryRequestId) return;
+  if (!result || result.ok !== true) {
+    toast((result && result.error) || 'Could not open this title in the Library.', 'err');
+    go('history');
+    return;
+  }
+  S.library = result.items || [];
+  renderLibraryCards(libVisibleItems());
+  updateLibraryToolbar(); updateLibraryCount();
+  const wantedMovie = group.media_type === 'movie';
+  const candidates = S.library.filter(item => libIsMovie(item) === wantedMovie)
+    .map(item => ({ item, score: titleSimilarity(item.title, group.title) }))
+    .sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+  let item;
+  if (best && best.score >= 0.90) {
+    item = best.item;
+    item.historyGroup = group;
+    item.historyOrigin = true;
+  } else {
+    // A history item can exist without a current local file or Library row.
+    // It still receives the same page layout and can be removed from History.
+    item = {
+      id: `history:${group.source}:${group.show_id}`,
+      title: group.title,
+      category: wantedMovie ? 'movie' : (group.media_type === 'anime' ? 'anime' : 'tv'),
+      media_type: group.media_type,
+      poster_url: group.poster_url || '',
+      path: '', folder_path: '', episode_count: group.episodeCount || 0,
+      season_count: group.episodeBySeason.size || 1,
+      downloaded_episodes: 0, total_episodes: group.episodeCount || 0,
+      missing_count: group.episodeCount || 0, missing_episodes: {},
+      historyOnly: true, historyGroup: group, historyOrigin: true,
+    };
+  }
+  S.activeLibraryItem = item;
+  openLibraryTitle(item.id, false, true);
+}
+
 async function loadLibraryTitle(item, soft = false) {
+  if (item && item.historyOnly && item.historyGroup) {
+    const token = ++libTitleToken;
+    const group = item.historyGroup;
+    renderHistoryOnlyTitle(item, group);
+    const r = await call('library_history_episodes', group.source, group.show_id, group.title, group.media_type);
+    if (token !== libTitleToken || !$('#ltBody')?.isConnected) return;
+    if (r && r.ok === true) {
+      Object.assign(item, r.item || {});
+      if (S.activeLibraryItem && String(S.activeLibraryItem.id) === String(item.id)) Object.assign(S.activeLibraryItem, r.item || {});
+      renderHistoryOnlyTitle(item, group, r.episodes || []);
+    }
+    return;
+  }
   const token = ++libTitleToken;
   const movie = libIsMovie(item);
   const body = $('#ltBody');
   if (!body) return;
   if (!soft) { body.setAttribute('aria-busy', 'true'); body.innerHTML = libTitleSkeletonHtml(); }
-  const episodesRequest = item.history_only
-    ? call('library_history_episodes', item.history_source, item.history_show_id)
-    : call('library_episodes', item.id);
-  const [r, groups] = await Promise.all([episodesRequest, movie ? null : loadLibraryHistory()]);
+  const [r, groups] = await Promise.all([call('library_episodes', item.id), loadLibraryHistory()]);
   if (token !== libTitleToken || !body.isConnected) return; // closed, or another title opened, while loading
   body.setAttribute('aria-busy', 'false');
   if (!r || r.ok !== true) { libPaintTitleHead(item, null, null); body.innerHTML = libTitleErrorHtml(item, r); return; }
-  if (movie) {
+  if (r.item) {
+    Object.assign(item, r.item);
+    if (S.activeLibraryItem && String(S.activeLibraryItem.id) === String(item.id)) Object.assign(S.activeLibraryItem, r.item);
+    const stored = libItemById(item.id); if (stored && stored !== item) Object.assign(stored, r.item);
+    renderLibraryCards(libVisibleItems());
+  }
+  item.historyGroup = libHistoryMatch(item, groups);
+  const currentIsMovie = libIsMovie(item);
+  if (currentIsMovie) {
     const files = (r.episodes || []).filter(e => !e.is_missing && e.file_path);
     S.libraryTitleData = { files };
     libPaintTitleHead(item, null, files);
@@ -2478,11 +2736,25 @@ async function loadLibraryTitle(item, soft = false) {
   libStoreInsight(item, ins); refreshLibraryCard(item); // the card behind this page learns what we just worked out
   const kindOf = new Map();
   ins.fresh.forEach(g => kindOf.set(g, 'fresh')); ins.earlier.forEach(g => kindOf.set(g, 'earlier')); ins.unknown.forEach(g => kindOf.set(g, 'unknown'));
-  const rows = [...ins.have.map(h => ({ ...h, kind: 'have' })), ...ins.gaps.map(g => ({ ...g, kind: kindOf.get(g) || 'unknown' }))].sort(libBySE);
-  const seasons = [...new Set(rows.map(x => x.season))].sort((a, b) => (a === 0) - (b === 0) || a - b); // Specials last
+  const rows = [
+    ...ins.have.map(h => ({ ...h, kind: 'have' })),
+    ...ins.gaps.map(g => ({ ...g, kind: kindOf.get(g) || 'unknown' })),
+    ...ins.upcoming.map(g => ({ ...g, kind: 'upcoming' })),
+  ].sort(libBySE);
+  const rowSeasons = rows.map(x => x.season);
+  const relationSeasons = String(item.category || '').toLowerCase() === 'anime'
+    ? (Array.isArray(item.anime_relations) ? item.anime_relations : []).filter(x => x && x.kind !== 'movie' && Number(x.season_number) > 0).map(x => Number(x.season_number))
+    : [];
+  const seasons = [...new Set([...rowSeasons, ...relationSeasons])].sort((a, b) => (a === 0) - (b === 0) || a - b); // Specials last
   const v = S.libraryTitleView;
-  if (v.season == null || !seasons.includes(v.season)) v.season = seasons[0] ?? null;
-  S.libraryTitleData = { ins, rows, seasons, multi: seasons.length > 1 };
+  const currentAnimeSeason = Number(item.anime_tmdb_season || (item.anime_relations || []).find(x => x && x.is_current)?.season_number || 0);
+  if (v.season == null || !seasons.includes(v.season)) v.season = (currentAnimeSeason && seasons.includes(currentAnimeSeason)) ? currentAnimeSeason : (seasons[0] ?? null);
+  const movies = String(item.category || '').toLowerCase() === 'anime'
+    ? (Array.isArray(item.anime_relations) ? item.anime_relations : []).filter(x => x && x.kind === 'movie' && String(x.title || '').trim())
+        .sort((a, b) => (Number(a.year) || 9999) - (Number(b.year) || 9999) || String(a.title).localeCompare(String(b.title)))
+    : [];
+  if (v.tab === 'movies' && !movies.length) v.tab = 'episodes';
+  S.libraryTitleData = { ins, rows, seasons, movies, multi: seasons.length > 1 || (String(item.category || '').toLowerCase() === 'anime' && Number(item.season_count) > 1) };
   libPaintTitleHead(item, ins, null);
   body.innerHTML = libTitleBodyHtml(item, S.libraryTitleData);
   libRenderTitleList();
@@ -2502,57 +2774,103 @@ function libMovieBodyHtml(item, files) {
       <button class="btn sm lib-play" type="button" data-act="playfile" data-path="${esc(f.file_path)}" aria-label="Play ${esc(f.file_name || item.title)}">${icon('play', 'sm')}Play</button></li>`).join('')}</ul></section>`;
 }
 function libTitleBodyHtml(item, d) {
-  const { ins, rows, seasons, multi } = d, v = S.libraryTitleView;
+  const { ins, rows, seasons, movies = [], multi } = d, v = S.libraryTitleView;
   let h = '';
+  const selectedSeason = v.season == null ? (seasons[0] ?? 1) : v.season;
+  const seasonRating = rows.find(r => r.season === selectedSeason && r.seasonRating > 0)?.seasonRating;
+  if (S.st.show_ratings !== false && seasonRating > 0) {
+    const ratingLabel = String(item.category || '').toLowerCase() === 'anime' ? 'Anime rating' : 'Season rating';
+    h += `<div class="lt-season-rating" aria-label="${ratingLabel}">${ratingLabel} ${libRatingText(seasonRating)}</div>`;
+  }
   if (ins.gaps.length) {
     const line = (cls, ic, label, list, tip) => list.length ? `
       <li class="${cls}"><span class="lib-gap-ic">${icon(ic, 'sm')}</span><span><b>${label}</b> <span class="lib-gap-eps">${esc(libRangeText(list, multi))}</span><span class="small muted lib-gap-tip">${esc(tip)}</span></span></li>` : '';
     h += `<section class="lib-gaps lt-gaps" aria-labelledby="ltGapsHead">
       <h2 id="ltGapsHead">Not on disk <span class="muted">· ${ins.gaps.length}</span></h2>
-      <ul>${line('warn', 'alert', 'Not downloaded', ins.fresh, LIB_TIPS.fresh)}${line('', 'clock', 'Downloaded earlier', ins.earlier, LIB_TIPS.earlier)}${line('', 'circle', 'No file found', ins.unknown, 'Couldn’t check these against your download history, so they may have been downloaded earlier.')}</ul>
+      <ul>${line('info', 'info', 'Not downloaded yet', ins.fresh, LIB_TIPS.fresh)}${line('', 'clock', 'Downloaded earlier', ins.earlier, LIB_TIPS.earlier)}${line('', 'circle', 'No file found', ins.unknown, 'Couldn’t check these against your download history, so they may have been downloaded earlier.')}</ul>
     </section>`;
   }
-  if (!rows.length) return h + '<section class="lt-section"><p class="muted lt-none">No episode files are on disk for this title right now.</p></section>';
-
+  const noFilesNote = !ins.have.length ? '<p class="muted lt-none">No episode files are on disk for this title right now. The list below still shows the episodes recorded for this season.</p>' : '';
+  if (ins.upcoming.length) {
+    h += `<section class="lt-section"><p class="small muted">${plural(ins.upcoming.length, 'upcoming episode')} are listed from season metadata and are not counted as missed downloads.</p></section>`;
+  }
   const gapSeasons = new Set(rows.filter(r => r.kind !== 'have').map(r => r.season));
   let seasonCtl = '';
-  if (multi) {
+  if (seasons.length > 1 || movies.length) {
     const label = n => `${libSeasonLabel(n)}${gapSeasons.has(n) ? '<i class="lt-gapdot" title="Has episodes not on disk"></i>' : ''}`;
     const aria = n => `${libSeasonLabel(n)}${gapSeasons.has(n) ? ', has episodes not on disk' : ''}`;
     seasonCtl = seasons.length <= 6
-      ? `<div class="seg" id="ltSeasonGroup" role="radiogroup" aria-label="Season">${seasons.map(n => `<button type="button" role="radio" tabindex="${n === v.season ? 0 : -1}" aria-checked="${n === v.season}" aria-label="${esc(aria(n))}" data-act="libseason" data-v="${n}">${label(n)}</button>`).join('')}</div>`
-      : `<select class="select" id="ltSeasonSelect" aria-label="Season">${seasons.map(n => `<option value="${n}" ${n === v.season ? 'selected' : ''}>${libSeasonLabel(n)}${gapSeasons.has(n) ? ' (has gaps)' : ''}</option>`).join('')}</select>`;
+      ? `<div class="seg" id="ltSeasonGroup" role="radiogroup" aria-label="Season">${seasons.map(n => `<button type="button" role="radio" tabindex="${v.tab === 'episodes' && n === v.season ? 0 : -1}" aria-checked="${v.tab === 'episodes' && n === v.season}" aria-label="${esc(aria(n))}" data-act="libseason" data-v="${n}">${label(n)}</button>`).join('')}${movies.length ? `<button type="button" role="radio" tabindex="${v.tab === 'movies' ? 0 : -1}" aria-checked="${v.tab === 'movies'}" data-act="libmovies" data-v="movies">Movies</button>` : ''}</div>`
+      : `<div class="lt-season-select-wrap"><select class="select" id="ltSeasonSelect" aria-label="Season">${seasons.map(n => `<option value="${n}" ${n === v.season ? 'selected' : ''}>${libSeasonLabel(n)}${gapSeasons.has(n) ? ' (has gaps)' : ''}</option>`).join('')}</select>${movies.length ? `<div class="seg"><button type="button" data-act="libmovies" data-v="movies" aria-pressed="${v.tab === 'movies'}">Movies</button></div>` : ''}</div>`;
   }
   const filters = [['all', 'All'], ['have', 'On disk'], ['gaps', 'Not on disk']];
-  const filterCtl = ins.gaps.length
+  const filterCtl = (ins.gaps.length || ins.upcoming.length)
     ? `<div class="seg lt-filter" id="ltFilterGroup" role="radiogroup" aria-label="Show episodes">${filters.map(([k, l]) => `<button type="button" role="radio" tabindex="${k === v.filter ? 0 : -1}" aria-checked="${k === v.filter}" data-act="libfilter" data-v="${k}">${l}</button>`).join('')}</div>` : '';
+  const episodeHeading = v.tab === 'movies' ? 'Movies' : (multi && v.season != null ? `${libSeasonLabel(v.season)} episodes` : 'Episodes');
   return h + `<section class="lt-section" aria-labelledby="ltEpHead">
-    <div class="section-head"><h2 id="ltEpHead">Episodes</h2><div class="count-badge" id="ltCount" role="status" aria-atomic="true"></div></div>
-    ${seasonCtl || filterCtl ? `<div class="lt-controls">${seasonCtl}${filterCtl}</div>` : ''}
+    <div class="section-head"><h2 id="ltEpHead">${esc(episodeHeading)}</h2><div class="count-badge" id="ltCount" role="status" aria-atomic="true"></div></div>
+    ${seasonCtl || filterCtl ? `<div class="lt-controls">${seasonCtl}${v.tab === 'episodes' ? filterCtl : ''}</div>` : ''}
+    ${v.tab === 'episodes' ? noFilesNote : ''}
     <ul class="lt-list" id="ltList" role="list"></ul>
   </section>`;
 }
 function libTitleRowHtml(r, multi) {
   const no = `<span class="lt-ep-no">E${pad2(r.episode)}</span>`;
+  const rating = libRatingText(r.rating, r.ratingScale);
   if (r.kind === 'have') {
-    return `<li class="lt-ep">${no}<span class="lt-ep-name" title="${esc(r.name)}">${esc(r.name || 'Episode file')}</span>${r.path ? `<button class="btn sm lib-play" type="button" data-act="playfile" data-path="${esc(r.path)}" aria-label="Play ${multi ? `${libSeasonLabel(r.season).toLowerCase()} ` : ''}episode ${r.episode}">${icon('play', 'sm')}Play</button>` : ''}</li>`;
+    return `<li class="lt-ep">${no}<span class="lt-ep-name" title="${esc(r.name)}">${esc(r.name || 'Episode file')}</span>${rating}
+      ${r.path ? `<button class="btn sm lib-play" type="button" data-act="playfile" data-path="${esc(r.path)}" aria-label="Play ${multi ? `${libSeasonLabel(r.season).toLowerCase()} ` : ''}episode ${r.episode}">${icon('play', 'sm')}Play</button>` : ''}
+      ${r.path && r.episodeId != null ? `<button class="btn sm danger lib-delete" type="button" data-act="libdeleteepisode" data-episode-id="${r.episodeId}" data-episode-number="${r.episode}" aria-label="Delete episode ${r.episode} from disk" title="Delete file; keep its Library history">${icon('trash-2', 'sm')}Delete</button>` : ''}</li>`;
   }
-  const [cls, ic, text, tip] = { fresh: ['warn', 'alert', 'Not downloaded', LIB_TIPS.fresh], earlier: ['', 'clock', 'Downloaded earlier', LIB_TIPS.earlier], unknown: ['', 'circle', 'No file found', LIB_TIPS.unknown] }[r.kind];
-  return `<li class="lt-ep gap">${no}<span class="lt-ep-name"><span class="pill ${cls}" title="${esc(tip)}">${icon(ic, 'sm')}${text}</span></span></li>`;
+  const [cls, ic, text, tip] = { fresh: ['info', 'info', 'Not downloaded yet', LIB_TIPS.fresh], earlier: ['', 'clock', 'Downloaded earlier', LIB_TIPS.earlier], unknown: ['', 'circle', 'No file found', LIB_TIPS.unknown], upcoming: ['', 'calendar-clock', 'Not aired yet', 'This episode has a future release date.'] }[r.kind];
+  return `<li class="lt-ep gap">${no}<span class="lt-ep-name">${r.name ? `<span class="lt-episode-title" title="${esc(r.name)}">${esc(r.name)}</span>` : ''}<span class="pill ${cls}" title="${esc(tip)}">${icon(ic, 'sm')}${text}</span></span>${rating}</li>`;
 }
 // Re-draws only the rows and the count, so the season and filter controls keep keyboard focus.
 function libRenderTitleList() {
   const d = S.libraryTitleData, list = $('#ltList'), count = $('#ltCount');
   if (!d || !d.rows || !list) return;
   const v = S.libraryTitleView;
+  const heading = $('#ltEpHead');
+  if (v.tab === 'movies') {
+    const movies = d.movies || [];
+    if (heading) heading.textContent = 'Movies';
+    if (count) count.textContent = `${movies.length} ${movies.length === 1 ? 'movie' : 'movies'}`;
+    list.classList.add('lt-movie-grid');
+    list.classList.remove('lt-list');
+    list.innerHTML = movies.length ? movies.map(m => {
+      const title = String(m.title || 'Untitled movie');
+      const relation = String(m.relation || 'RELATED').replaceAll('_', ' ').toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
+      const rating = Number(m.rating);
+      const poster = String(m.poster || '').trim();
+      const meta = [
+        m.year ? `<span class="lt-movie-meta-chip">${icon('calendar', 'sm')}${esc(m.year)}</span>` : '',
+        Number.isFinite(rating) && rating > 0 ? `<span class="lt-movie-meta-chip lt-movie-rating">${icon('star', 'sm')}${rating.toFixed(1)}/10</span>` : '',
+      ].filter(Boolean).join('');
+      return `<li class="lt-movie-card">
+        <div class="lt-movie-poster"><span class="ph" aria-hidden="true">${icon('film', 'xl')}</span>${poster ? `<img data-remote="${esc(poster)}" alt="Poster for ${esc(title)}" loading="lazy">` : ''}<span class="lt-movie-format">Movie</span></div>
+        <div class="lt-movie-content"><h3 class="lt-movie-title" title="${esc(title)}">${esc(title)}</h3>
+          <div class="lt-movie-meta">${meta || '<span class="muted small">Release details unavailable</span>'}</div>
+          <span class="lt-movie-relation">${esc(relation)}</span>
+        </div>
+      </li>`;
+    }).join('') : '<li class="lt-empty">No related movies found.</li>';
+    if (movies.length) loadPosters();
+    return;
+  }
+  list.classList.remove('lt-movie-grid');
+  list.classList.add('lt-list');
+  if (heading) heading.textContent = d.multi && v.season != null ? `${libSeasonLabel(v.season)} episodes` : 'Episodes';
   const inSeason = d.rows.filter(r => v.season == null || r.season === v.season);
-  const have = inSeason.filter(r => r.kind === 'have').length, gaps = inSeason.length - have;
+  const have = inSeason.filter(r => r.kind === 'have').length;
+  const upcoming = inSeason.filter(r => r.kind === 'upcoming').length;
+  const gaps = inSeason.filter(r => r.kind !== 'have' && r.kind !== 'upcoming').length;
   const shown = inSeason.filter(r => v.filter === 'all' || (v.filter === 'have') === (r.kind === 'have'));
-  if (count) count.textContent = `${have} on disk${gaps ? ` · ${gaps} not on disk` : ''}`;
+  if (count) count.textContent = `${have} on disk${gaps ? ` · ${gaps} not downloaded` : ''}${upcoming ? ` · ${upcoming} upcoming` : ''}`;
   list.innerHTML = shown.length ? shown.map(r => libTitleRowHtml(r, d.multi)).join('')
-    : `<li class="lt-empty">${v.filter === 'gaps' ? 'Every episode in this season is on disk.' : 'No episodes from this season are on disk.'}</li>`;
+    : `<li class="lt-empty">${v.filter === 'gaps' ? 'Every released episode in this season is on disk.' : 'No episodes from this season are on disk.'}</li>`;
 }
 function libSetSeg(group, value) {
+  if (!group) return;
   $$('[role=radio]', group).forEach(b => { const on = b.dataset.v === String(value); b.setAttribute('aria-checked', String(on)); b.tabIndex = on ? 0 : -1; });
 }
 // ---------------------------------------------------------------------------------------- downloads screen
@@ -2725,40 +3043,16 @@ function renderHistoryGroups(groups) {
     const clearBtn = `<button class="btn" type="button" data-act="histclearfilters">Clear Filters</button>`;
     results.innerHTML = groups.length
       ? `<div class="panel empty"><div class="ico">${icon('search', 'lg')}</div><h3>${S.history.search ? `No history matches “${esc(S.history.search)}”` : 'Nothing here'}</h3><p>Try another title, or show all sources.</p><div class="hw-empty-actions">${clearBtn}</div></div>`
-      : `<div class="panel empty"><div class="ico">${icon('clock', 'lg')}</div><h3>No downloads yet</h3><p>Shows you download will appear here, so you can see what you have and pick up where you left off.</p><div class="hw-empty-actions"><button class="btn primary" type="button" data-act="nav" data-to="new">${icon('search', 'sm')}Find a Show</button></div></div>`;
+      : `<div class="panel empty"><div class="ico">${icon('clock', 'lg')}</div><h3>No history yet</h3><p>Shows you download will appear here, so you can see what you have and pick up where you left off.</p><div class="hw-empty-actions"><button class="btn primary" type="button" data-act="nav" data-to="new">${icon('search', 'sm')}Find a Show</button></div></div>`;
     return;
   }
   results.innerHTML = `<div class="cards-grid hw-grid">${visible.map(g => histCardHtml(g, (S.history.groups || []).indexOf(g))).join('')}</div>`;
-  histKeepDialogFocusTarget();
-  loadPosters();
-}
-function histKeepDialogFocusTarget() {
-  const dlg = $('#historyDlg'); if (!dlg || !dlg.open || !S.histDlg) return;
-  const gi = (S.history.groups || []).indexOf(S.histDlg.group);
-  const btn = document.querySelector(`.history-media-card[data-gi="${gi}"] button`) || $('#historySearch');
-  if (btn) dialogReturnFocus.set(dlg, btn);
-}
-function histDialogRender() {
-  const g = S.histDlg && S.histDlg.group; if (!g) return;
-  const isMovie = g.media_type === 'movie', last = relTimeParts(g.last_downloaded);
-  $('#histDlgTitle').textContent = g.title;
-  $('#histDlgMeta').textContent = `${srcName(g.source)} · ${isMovie ? 'Movie' : `${plural(g.episodeCount, 'episode')} downloaded`}`;
-  $('#histDlgDate').textContent = last ? `Last download ${last.text} (${last.full})` : '';
-  const kind = (g.poster_url || '').includes('image.tmdb.org') ? 'tmdb' : 'wit';
-  $('#histDlgPoster').innerHTML = `<span class="ph">${icon(isMovie ? 'film' : 'tv', 'xl')}</span>${g.poster_url ? `<img data-remote="${esc(g.poster_url)}" data-kind="${kind}" alt="">` : ''}`;
-  $('#histDlgActions').innerHTML = `<button class="btn primary" type="button" data-act="histfind">${icon('search', 'sm')}Find on Download Screen</button><button class="btn ghost danger" type="button" data-act="histremove">${icon('trash-2', 'sm')}Remove From History</button>`;
-  $('#histDlgActions').hidden = false; $('#histDlgConfirm').hidden = true; $('#histDlgConfirm').innerHTML = '';
-  if (isMovie) $('#histDlgList').innerHTML = '<p class="muted hist-note">This movie was downloaded. History keeps a record so you don’t grab it twice.</p>';
-  else {
-    const seasons = [...g.episodeBySeason.entries()].sort((a, b) => a[0] - b[0]), showSeason = g.source !== 'wit' || seasons.length > 1;
-    $('#histDlgList').innerHTML = seasons.map(([s, eps]) => `<section class="hist-season">${showSeason ? `<div class="hist-season-head"><b>Season ${s}</b><span class="muted small">${plural(eps.size, 'episode')}</span></div>` : `<div class="hist-season-head"><b>Downloaded</b><span class="muted small">${plural(eps.size, 'episode')}</span></div>`}<p>${esc(hwRanges([...eps]).map(hwRangeText).join(', '))}</p></section>`).join('');
-  }
   loadPosters();
 }
 async function loadMissingHistoryPosters(groups) {
   for (let i=0; i<Math.min(groups.length, 30); i++) {
     const group=groups[i];
-    if (group.poster_url || !group.title) continue;
+    if (group.poster_url || !group.title || group.source === 'wit' || String(group.media_type || '').toLowerCase() === 'anime') continue;
     const res=await call('tmdb_search',group.title);
     if (!res || !res.ok) continue;
     const wantedKinds=group.source==='wit'?['tv']:['movie','tv'];
@@ -2799,7 +3093,7 @@ function renderDownloads() {
   if (!j) {
     const key = 'empty';
     if (lastDlJobKey !== key) {
-      top.innerHTML = `<header class="page-head"><h1>Downloads</h1></header><div class="panel empty"><div class="ico">${icon('download', 'lg')}</div><h3>No downloads yet</h3><p>When you start a download, you can follow its progress here.</p><div style="margin-top:16px"><button class="btn primary" data-act="nav" data-to="new">${icon('plus', 'sm')}New Download</button></div></div>`;
+      top.innerHTML = `<header class="page-head"><h1>Download Progress</h1></header><div class="panel empty"><div class="ico">${icon('download', 'lg')}</div><h3>Nothing is downloading</h3><p>When you start a download, you can follow its progress here.</p><div style="margin-top:16px"><button class="btn primary" data-act="nav" data-to="new">${icon('plus', 'sm')}New Download</button></div></div>`;
       lastDlJobKey = key;
     }
     if (tech) tech.hidden = true;
@@ -2811,7 +3105,7 @@ function renderDownloads() {
   const shellMissing = !$('#dlBanners', top) || !$('#dlActions', top) || !$('#dlEpisodeRows', top);
   if (lastDlJobKey !== jobKey || shellMissing) {
     top.innerHTML = `
-      <header class="page-head"><h1>Downloads</h1></header>
+      <header class="page-head"><h1>Download Progress</h1></header>
       <div id="dlBanners" aria-live="polite"></div>
       <div id="dlLiveStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
       <div class="panel">
@@ -3062,6 +3356,7 @@ function renderSettings() {
       <h2>Appearance</h2>
       <div class="panel">
         ${row('Mode', 'Light, dark, or follow your Windows setting.', seg('theme', [['light', 'Light'], ['dark', 'Dark'], ['system', 'Same as Windows']]))}
+        ${row('Show ratings', 'Display ratings for shows, seasons, and individual episodes in the Library.', sw('show_ratings'))}
         <div class="palette-block"><div class="lbl" id="paletteLbl">Color theme</div><div class="desc">Pick the colors that are easiest on your eyes. Changes apply instantly.</div>
           <div class="palette-grid" id="paletteGrid" role="radiogroup" aria-labelledby="paletteLbl">${paletteGridHtml()}</div></div>
       </div>
@@ -3119,6 +3414,13 @@ function renderSettings() {
         ${row('Subtitle provider API key', 'Only needed by subtitle providers that require an account key. Stored encrypted with Windows DPAPI.', `<div class="credential-controls"><input type="password" id="subApiInput" class="input sm" style="width:200px" placeholder="Paste API key..." aria-label="Subtitle provider API key"><button type="button" class="btn sm" data-act="toggleSecret" data-target="subApiInput" aria-label="Show subtitle API key" aria-pressed="false">Show</button><button type="button" class="btn sm" data-act="subsavekey">Save key</button><span id="subKeyStatus" class="credential-status small muted" role="status" aria-live="polite" aria-atomic="true"></span></div>`)}
       </div>
     </div>
+
+        <div class="set-group" style="margin-bottom:0">
+          <h3 style="font-size:14px;margin-bottom:8px">Application Updates</h3>
+          <div class="panel">
+            ${row('WitAnime version', 'Check GitHub for the latest stable release whenever you want.', `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><button type="button" class="btn sm" data-act="manualupdatecheck">${icon('refresh-cw', 'sm')}Check for updates</button><button type="button" class="btn primary sm" id="manualUpdateInstall" data-act="updateinstall" hidden>Install update</button><span id="manualUpdateStatus" class="credential-status small muted" role="status" aria-live="polite">Automatic checks run when the app starts.</span></div>`)}
+          </div>
+        </div>
 
     <details class="adv-settings-box">
       <summary class="adv-settings-summary">
@@ -3257,14 +3559,42 @@ const actions = {
   },
   async updatedismiss() {
     const version = S.updateInfo && S.updateInfo.latest_version;
+    const install = $('#manualUpdateInstall'); if (install) install.hidden = true;
     if (version) await call('update_dismiss', version);
     S.updateInfo = null;
     const box = $('#updateBanner'); if (box) box.hidden = true;
+  },
+  async manualupdatecheck(el) {
+    const status = $('#manualUpdateStatus');
+    if (el.dataset.pending === 'true') return;
+    el.disabled = true; el.dataset.pending = 'true';
+    if (status) { status.textContent = 'Checking GitHub Releases…'; status.className = 'credential-status small muted'; }
+    try {
+      const r = await call('update_check', true);
+      if (r && r.ok && r.available) {
+        showUpdateBanner(r);
+        const install = $('#manualUpdateInstall'); if (install) install.hidden = false;
+        if (status) { status.textContent = `Version ${r.latest_version} is available.`; status.className = 'credential-status small success'; }
+      } else if (r && r.ok) {
+        const install = $('#manualUpdateInstall'); if (install) install.hidden = true;
+        if (status) { status.textContent = r.dismissed ? `Version ${r.latest_version} was dismissed.` : `You’re up to date (${r.current_version || S.meta?.version || 'current version'}).`; status.className = 'credential-status small success'; }
+      } else {
+        const install = $('#manualUpdateInstall'); if (install) install.hidden = true;
+        if (status) { status.textContent = (r && r.error) || 'Could not check for updates.'; status.className = 'credential-status small error'; }
+      }
+    } catch (err) {
+      if (status) { status.textContent = `Could not check for updates: ${err && err.message || err}`; status.className = 'credential-status small error'; }
+    } finally {
+      if (el.isConnected) { el.disabled = false; delete el.dataset.pending; }
+    }
   },
   witcard: el => witPick(+el.dataset.i),
   witchange: () => clearActiveShow(),
   witretry: () => witSearch(),
   tmdbcard: el => tmdbPick(+el.dataset.i),
+  animecard: el => animePick(el.dataset.provider, +el.dataset.i),
+  animeretry: () => { const q = S.idx.tm.q; if (q) animeSearch(q); },
+  animechange() { const I = S.idx; I.tm.animeRef = null; I.tm.tok++; I.tm.phase = 'results'; renderAll(); },
   tmdbretry: () => { const q = S.idx.tm.q; if (q) tmdbSearch(q); },
   tmdbchange() { const I = S.idx; I.tm.ref = null; I.tm.related = null; I.tm.tok++; resetIdxChoice(); I.tm.phase = I.tm.results.length ? 'results' : 'idle'; renderAll(); },
   collectionall() { S.idx.tm.collectionOnly=false; renderTmdbRelated(); },
@@ -3279,34 +3609,12 @@ const actions = {
   wlretry: () => renderWatchlist(),
   wldownload(el) {
     const item = (S.watchlist || []).find(x => String(x.id) === String(el.dataset.id)); if (!item) return;
-    S.watchlistDownloadTarget = { id: item.id, source: item.source, title: item.title };
     findOnDownload(item.source, item.url || item.title);
   },
   histsrc: el => { S.history.src = el.dataset.src; renderHistoryGroups(S.history.groups || []); },
   histclearfilters: () => { S.history.src = 'all'; S.history.search = ''; renderHistoryGroups(S.history.groups || []); },
-  async histdetail(el) {
-    const g = (S.history.groups || [])[+el.dataset.gi]; if (!g) return;
-    const r = await call('library_history_title', g.source, g.show_id);
-    if (!r || !r.ok || !r.item) { toast((r && r.error) || 'Could not open this title.', 'err'); return; }
-    go('library');
-    openLibraryTitle(r.item.id, false, r.item);
-  },
-  histfind() { const g = S.histDlg && S.histDlg.group; if (!g) return; $('#historyDlg').close(); findOnDownload(g.source, g.title); },
-  histremove() {
-    const g = S.histDlg && S.histDlg.group; if (!g) return;
-    $('#histDlgActions').hidden = true; const c = $('#histDlgConfirm'); c.hidden = false;
-    c.innerHTML = `<div class="hw-callout hist-confirm" role="group" aria-labelledby="histConfirmTitle">${icon('alert')}<div><b id="histConfirmTitle">Remove “${esc(g.title)}” from History?</b><p class="small muted">This only removes the history record and episode count. Your downloaded video files stay where they are.</p><p class="small hist-err" id="histConfirmErr" role="alert"></p><div class="hw-dlg-actions"><button class="btn" type="button" data-act="histremovecancel">Keep It</button><button class="btn danger solid" type="button" data-act="histremoveyes">Remove Record</button></div></div></div>`;
-    c.querySelector('[data-act="histremovecancel"]').focus();
-  },
-  histremovecancel() { const c = $('#histDlgConfirm'); c.hidden = true; c.innerHTML = ''; $('#histDlgActions').hidden = false; const b = $('#histDlgActions [data-act="histremove"]'); if (b) b.focus(); },
-  async histremoveyes(el) {
-    const g = S.histDlg && S.histDlg.group; if (!g || el.disabled) return;
-    el.disabled = true; el.textContent = 'Removing…';
-    const r = await call('clear_show_history', g.source, g.show_id);
-    if (!r || !r.ok) { el.disabled = false; el.textContent = 'Remove Record'; $('#histConfirmErr').textContent = (r && r.error) || 'Could not remove this show from history. Nothing was changed.'; return; }
-    $('#historyDlg').close(); S.histDlg = null; toast('Removed from History. Your video files were kept.', 'ok'); renderHistory();
-  },
-  idxclassic() { const q = S.idx.tm.q || ($('#mainQuery').value || '').trim(); if (q) $('#mainQuery').value = q; S.idx.tm.ref = null; S.idx.tm.phase = 'idle'; startFind(q); },
+  histdetail(el) { const g = (S.history.groups || [])[+el.dataset.gi]; if (g) openHistoryTitleInLibrary(g); },
+  idxclassic() { const q = S.idx.tm.q || ($('#mainQuery').value || '').trim(); if (q) $('#mainQuery').value = q; S.idx.tm.ref = null; S.idx.tm.animeRef = null; S.idx.tm.phase = 'idle'; S.idx.tm.tok++; startFind(q); },
   cand(el) { S.idx.cand = +el.dataset.i; renderMainResults(); },
   canduse() { const c = S.idx.cands[S.idx.cand]; if (c) loadShow(c.url); },
   async idxcancel() { await call('idx_cancel'); S.idx.phase = 'idle'; S.helper = null; renderMainResults(); },
@@ -3431,7 +3739,7 @@ const actions = {
     try {
       const r = await call('watchlist_check', sid);
       if (r && r.ok === true) {
-        if (r.has_new) toast(`New episodes detected for ${r.title}!`, 'ok', 4000);
+        if (r.has_new) toast(`New episodes for ${r.title}: ${wlEpisodeText(r.new_episodes) || r.new_count}.`, 'ok', 5000);
         else toast(`No new episodes found for ${r.title}.`, 'info', 3000);
         await renderWatchlist();
       } else toast((r && r.error) || 'Check failed. Please try again.', 'err');
@@ -3482,42 +3790,66 @@ const actions = {
 
   // Library
   async libscan() { return runLibraryScan(false); },
-  libdetail: (el, e) => { if (e) e.preventDefault(); openLibraryTitle(el.dataset.id); },
-  libback: (el, e) => { if (e) e.preventDefault(); closeLibraryTitle(); },
-  libtitleretry: () => { if (S.activeLibraryItem) loadLibraryTitle(S.activeLibraryItem); },
-  async libhistoryremove() {
+  async libdeleteepisode(el) {
     const item = S.activeLibraryItem;
-    if (!item || !item.history_source || !item.history_show_id || item.history_removed) return;
+    const episodeId = Number(el.dataset.episodeId);
+    const episodeNumber = Number(el.dataset.episodeNumber);
+    if (!item || item.historyOnly || !Number.isInteger(episodeId) || episodeId <= 0) return;
     const yes = await confirmDialog({
-      title: `Remove “${item.title}” from History?`,
-      message: 'This hides the downloaded-episode record from History. Your video files and Library entries will not be deleted. You can undo this from this page.',
-      ok: 'Remove from History', danger: true,
+      title: 'Delete this episode file?',
+      message: `Delete episode ${episodeNumber} from disk? Its download record will stay in the Library as “Downloaded earlier”, and the show will remain in your Library.`,
+      ok: 'Delete file', danger: true,
     });
     if (!yes) return;
-    const r = await call('clear_show_history', item.history_source, item.history_show_id);
+    const r = await call('library_delete_episode', item.id, episodeId);
+    if (!r || r.ok !== true) { toast((r && r.error) || 'Could not delete this episode file.', 'err'); return; }
+    const updated = await call('library_list', 'all', '');
+    if (updated && updated.ok) S.library = updated.items || [];
+    const fresh = libItemById(item.id) || item;
+    S.activeLibraryItem = fresh;
+    toast('Episode file deleted. Its completed record was kept in the Library.', 'ok');
+    await loadLibraryTitle(fresh, true);
+    renderLibraryCards(libVisibleItems()); updateLibraryCount();
+  },
+  async libhistoryremove() {
+    const item = S.activeLibraryItem, group = item && item.historyGroup;
+    if (!item || !group) return;
+    const yes = await confirmDialog({ title: 'Remove from History?', message: `Remove ${item.title} and its downloaded-episode records from History? Your video files will stay on disk.`, ok: 'Remove from History', danger: true });
+    if (!yes) return;
+    const r = await call('clear_show_history', group.source, group.show_id);
     if (!r || !r.ok) { toast((r && r.error) || 'Could not remove this title from History.', 'err'); return; }
-    item.history_removed = true;
-    resetLibraryCaches();
-    await loadLibraryTitle(item, true);
-    const body = $('#ltBody');
-    if (body) body.insertAdjacentHTML('afterbegin', `<div class="banner warn" role="status"><div class="b-txt"><b>Removed from History</b><div class="b-body">Your downloaded files are untouched.</div></div><button class="btn sm" type="button" data-act="libhistoryundo">Undo</button></div>`);
-    await renderLibrary();
-    toast('History record removed. Your files were kept.', 'ok');
+    item.historyGroup = null;
+    item.historyOrigin = false;
+    S.libraryHistory = null;
+    S.history.groups = (S.history.groups || []).filter(g => !(g.source === group.source && String(g.show_id) === String(group.show_id)));
+    if (item.historyOnly) {
+      toast('Removed from History. Your video files were kept.', 'ok');
+      S.libraryTitlePushed = false;
+      try { history.replaceState(null, '', `${location.pathname}${location.search}#history`); } catch {}
+      leaveLibraryTitle(false);
+      go('history');
+    } else {
+      toast('Removed from History. Your video files were kept.', 'ok');
+      const crumb = $('.lt-back');
+      if (crumb) { crumb.href = '#library'; crumb.dataset.act = 'libback'; crumb.innerHTML = `${icon('chevron-left', 'sm')}Library`; }
+      await loadLibraryTitle(item, true);
+    }
   },
-  async libhistoryundo() {
-    const item = S.activeLibraryItem;
-    if (!item || !item.history_source || !item.history_show_id || !item.history_removed) return;
-    const r = await call('restore_show_history', item.history_source, item.history_show_id);
-    if (!r || !r.ok) { toast((r && r.error) || 'Could not restore this History record.', 'err'); return; }
-    item.history_removed = false;
-    resetLibraryCaches();
-    await loadLibraryTitle(item, true);
-    await renderLibrary();
-    toast('History record restored.', 'ok');
-  },
+  libdetail: (el, e) => { if (e) e.preventDefault(); openLibraryTitle(el.dataset.id); },
+  libback: (el, e) => { if (e) e.preventDefault(); closeLibraryTitle(); },
+  histback: (el, e) => { if (e) e.preventDefault(); leaveLibraryTitle(false); S.libraryTitlePushed = false; try { history.replaceState(null, '', `${location.pathname}${location.search}#history`); } catch {} go('history'); },
+  libtitleretry: () => { if (S.activeLibraryItem) loadLibraryTitle(S.activeLibraryItem); },
   libseason(el) {
     S.libraryTitleView.season = Number(el.dataset.v);
+    S.libraryTitleView.tab = 'episodes';
     libSetSeg(el.closest('[role=radiogroup]'), el.dataset.v);
+    libRenderTitleList();
+  },
+  libmovies(el) {
+    S.libraryTitleView.tab = 'movies';
+    const group = el.closest('[role=radiogroup]');
+    if (group) libSetSeg(group, 'movies');
+    else el.setAttribute('aria-pressed', 'true');
     libRenderTitleList();
   },
   libfilter(el) {
@@ -3591,6 +3923,27 @@ document.addEventListener('change', async e => {
     if (S.screen === 'settings') renderServerSettingsRows({ srv: t.dataset.srv }); else renderReview();
     return;
   }
+  if (t.dataset.actChange === 'libcategory') {
+    const item = libItemById(t.dataset.id) || S.activeLibraryItem;
+    if (!item || String(item.id) !== String(t.dataset.id)) return;
+    const previous = item.category_override || 'auto';
+    const selected = t.value;
+    t.disabled = true;
+    const r = await call('library_set_category', item.id, selected);
+    t.disabled = false;
+    if (!r || r.ok !== true || !r.item) {
+      t.value = previous;
+      toast((r && r.error) || 'Could not update this category.', 'err');
+      return;
+    }
+    Object.assign(item, r.item);
+    if (S.activeLibraryItem && String(S.activeLibraryItem.id) === String(item.id)) Object.assign(S.activeLibraryItem, r.item);
+    renderLibraryCards(libVisibleItems());
+    updateLibraryCount();
+    await loadLibraryTitle(item, true);
+    toast(selected === 'auto' ? 'Automatic category enabled.' : `Category changed to ${libCategoryLabel(selected)}.`, 'ok');
+    return;
+  }
   if (t.dataset.actChange === 'collectiontoggle') {
     const id=String(t.dataset.id), chosen=new Set(S.idx.tm.collectionSelected||[]);
     if(t.checked) chosen.add(id); else chosen.delete(id);
@@ -3643,6 +3996,10 @@ document.addEventListener('change', async e => {
     }
     set({ [key]: v });
     if (key === 'theme') applyTheme();
+    if (key === 'show_ratings' && S.libraryTitleData && S.activeLibraryItem) {
+      const data = S.libraryTitleData, body = $('#ltBody');
+      if (data.rows && body) { libPaintTitleHead(S.activeLibraryItem, data.ins, null); body.innerHTML = libTitleBodyHtml(S.activeLibraryItem, data); libRenderTitleList(); }
+    }
     if (key === 'batch_size') {
       S.history.batchSize = parseInt(v, 10) || 7;
       if (S.screen === 'new') renderStorageAndEpisodes();
@@ -3839,7 +4196,6 @@ function bindStatic() {
   const on = (sel, ev, fn) => { const el = $(sel); if (el) el.addEventListener(ev, fn); };
 
   on('#mainSearchForm', 'submit', e => { e.preventDefault(); runMainSearch(); });
-  on('#histDlgClose', 'click', () => $('#historyDlg').close());
   document.addEventListener('keydown', e => {
     if (e.key !== 'Enter') return;
     if (e.target && e.target.id === 'epRangeInp') { e.preventDefault(); applyEpisodeRange(); }
@@ -3886,7 +4242,7 @@ function bindStatic() {
 
   on('#helpBtn', 'click', () => {
     const info = $('#aboutInfo');
-    if (info) info.textContent = `WitAnime Media Manager ${S.meta.version || ''} · ${S.meta.app_dir || ''}`;
+    if (info) info.innerHTML = `WitAnime Media Manager ${esc(S.meta.version || '')} · ${esc(S.meta.app_dir || '')}<div class=\"tmdb-attribution\"><img class=\"tmdb-logo\" src=\"https://www.themoviedb.org/assets/2/v4/logos/v2/blue_square_2-d537fb228cf3ded904ef09b136fe3fec72548ebc1fea3fbbd1ad9e36364db38b.svg\" alt=\"TMDB logo\"><span>This product uses the TMDB API but is not endorsed or certified by TMDB. <a href=\"https://www.themoviedb.org\" target=\"_blank\" rel=\"noopener noreferrer\">The Movie Database</a> · <a href=\"https://www.themoviedb.org/about/logos-attribution\" target=\"_blank\" rel=\"noopener noreferrer\">Logo & attribution</a></span></div>`;
     showDialog($('#helpDlg'), $('#helpBtn'));
   });
   on('#helpClose', 'click', () => $('#helpDlg').close());
@@ -3924,7 +4280,7 @@ function bindStatic() {
   });
   document.addEventListener('change', e => {
     if (e.target && e.target.id === 'libMissingToggle') { S.libraryMissingOnly = e.target.checked; renderLibrary(); }
-    if (e.target && e.target.id === 'ltSeasonSelect') { S.libraryTitleView.season = Number(e.target.value); libRenderTitleList(); }
+    if (e.target && e.target.id === 'ltSeasonSelect') { S.libraryTitleView.season = Number(e.target.value); S.libraryTitleView.tab = 'episodes'; libRenderTitleList(); }
     if (e.target && e.target.id === 'historySort') { S.history.sort = e.target.value; renderHistoryGroups(S.history.groups || []); }
   });
 

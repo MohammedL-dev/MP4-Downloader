@@ -42,7 +42,7 @@ from mediaserver_client import MediaServerClient
 logger = logging.getLogger("app_backend")
 
 
-APP_VERSION = "2.1.6"
+APP_VERSION = "2.1.7"
 SETTINGS_PATH = Path(os.environ.get("WITDL_SETTINGS") or (APP_DIR / "settings.json"))
 SCRIPT_WIT = Path(os.environ.get("WITDL_ENGINE_WIT") or (APP_DIR / "witanime_dl.py"))
 SCRIPT_IDX = Path(os.environ.get("WITDL_ENGINE_IDX") or (APP_DIR / "index_dl.py"))
@@ -60,11 +60,11 @@ SERVER_INFO = {
     "hexload": ("Hexload", "Experimental", True),
 }
 NAMING = {"clean": "{show} - S{season:02}E{episode:02}{ext}", "original": "original"}
-CATEGORY_LABELS = {"tvs": "TV series", "kdrama": "Korean drama", "asiandrama": "Asian drama",
+CATEGORY_LABELS = {"anime": "Anime", "tvs": "TV series", "kdrama": "Korean drama", "asiandrama": "Asian drama",
                    "movies": "Movie", "misc": "Other"}
 
 DEFAULTS = {
-    "source": "wit", "theme": "light",
+    "source": "wit", "theme": "light", "show_ratings": True,
     "wizard_completed": False,
     "batch_size": 7,
     "minimum_free_disk_space_mb": 300,
@@ -178,11 +178,6 @@ class Settings:
                         try: v = max(0, min(1048576, int(v)))
                         except (TypeError, ValueError): v = 300
                     self.data[k] = v
-                elif isinstance(k, str) and k and not k.startswith("__"):
-                    # The redesigned UI can introduce settings (such as `palette`)
-                    # independently of the backend release. Preserve them rather
-                    # than silently dropping them through a DEFAULTS whitelist.
-                    self._extra[k] = v
             tmp = self.path.with_suffix(".tmp")
             try:
                 tmp.write_text(json.dumps({**self._extra, **self.data}, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -195,15 +190,15 @@ class Settings:
                 except OSError:
                     pass
             # In-memory values always reflect what the person just chose for this session; `save_error` says whether they reached the disk.
-            return json.loads(json.dumps({**self._extra, **self.data}))
+            return dict(self.data)
 
     def get(self, key, default=None):
         with self.lock:
-            return self.data.get(key, self._extra.get(key, default))
+            return self.data.get(key, default)
 
     def snapshot(self):
         with self.lock:
-            return json.loads(json.dumps({**self._extra, **self.data}))
+            return json.loads(json.dumps(self.data))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -925,7 +920,6 @@ class Api:
     def reset_settings(self):
         with self.settings.lock:
             self.settings.data = json.loads(json.dumps(DEFAULTS))
-            self.settings._extra = {}
         st = self.settings.update({})
         return {"ok": True, "settings": st, "saved": not self.settings.save_error, "save_error": self.settings.save_error}
 
@@ -1283,12 +1277,6 @@ class Api:
             ok = write()
         if not ok:
             logger.error("History write failed for %s episode %s", tracker.title, ep_id)
-        elif hasattr(self, "watchlist_mgr") and self.watchlist_mgr:
-            try:
-                episode_key = str(episode) if tracker.source == "wit" else f"{season}:{episode}"
-                self.watchlist_mgr.acknowledge_download(tracker.source, show_id, episode_key)
-            except Exception:
-                logger.debug("Could not acknowledge completed Watchlist episode", exc_info=True)
         return ok
 
     # ------------------------------------------------------------------ history <-> files on disk
@@ -1770,11 +1758,15 @@ class Api:
         q = (query or "").strip()
         if not q:
             return {"ok": False, "error": "Type a show name or paste a link first."}
-        self.settings.update({"idx_query": q, "idx_category": category, "browser": browser})
+        requested_category = str(category or "auto").strip().lower()
+        # The index site has no separate Anime directory. Search all index
+        # categories for anime, but preserve the user's Anime preference in Settings.
+        index_category = "auto" if requested_category == "anime" else requested_category
+        self.settings.update({"idx_query": q, "idx_category": requested_category, "browser": browser})
         if q.lower().startswith("http"):
             return self.idx_load(q, browser, show_browser)
         out = self._tmp / f"find_{self.helper['id'] + 1}.json"
-        return self._start_helper("find", ["--find", q, "--category", category or "auto", "--json-out", str(out)],
+        return self._start_helper("find", ["--find", q, "--category", index_category or "auto", "--json-out", str(out)],
                                   browser, show_browser)
 
     @_guard
@@ -1797,8 +1789,8 @@ class Api:
                 "ext": h.get("ext", ""), "size_label": ic.fmt_size(size) if size else "", "files": h.get("files")}
 
     @_guard
-    def tmdb_search(self, query):
-        """Search TMDB (movies + TV shows) -> result cards: poster, title, original title, year, type, description."""
+    def tmdb_search(self, query, check_anime=False):
+        """Search TMDB only. Anime catalogue searches use anime_search instead."""
         q = tmdb_client.clean_query(query)
         if len(q) < 2:
             return {"ok": False, "field": "query", "error": "Type at least two letters of a title."}
@@ -1810,6 +1802,16 @@ class Api:
         return {"ok": True, "query": q, **r}
 
     @_guard
+    def anime_search(self, query):
+        """Search Tenrai and AniList in independent result groups for Anime."""
+        import library_metadata
+        q = str(query or "").strip()
+        if len(q) < 2:
+            return {"ok": False, "field": "query", "error": "Type at least two letters of an anime title."}
+        self.settings.update({"idx_query": q, "idx_category": "anime"})
+        return {"ok": True, "query": q, **library_metadata.search_anime_catalogues(q)}
+
+    @_guard
     def tmdb_related(self, media_type, tmdb_id, collection_id=None):
         """Fetch TMDB movie collection parts or TV/movie recommendations."""
         try:
@@ -1818,6 +1820,13 @@ class Api:
             return {"ok": True, "kind": "recommendations", "items": tmdb_client.recommendations(media_type, tmdb_id)}
         except tmdb_client.TmdbError as e:
             return {"ok": False, "error": str(e), "code": e.code}
+
+    @_guard
+    def anime_recommendations(self, title, aliases=None):
+        """Get anime recommendations from Tenrai/MAL and AniList, without TMDB matching."""
+        import library_metadata
+        clean_aliases = [str(value).strip() for value in (aliases or []) if str(value or "").strip()]
+        return library_metadata.get_anime_recommendations(str(title or ""), aliases=clean_aliases)
 
     @_guard
     def download_history_all(self, limit=500):
@@ -1851,6 +1860,8 @@ class Api:
     def tmdb_pick(self, media_type, tmdb_id, category="auto", deep=False, browser="auto", show_browser=False):
         """The user chose a TMDB card: read its details (titles, year, type) and look for the matching folders on
         111477 in the background. The candidates come back through poll() as helper.result (kind "match")."""
+        if str(category or "auto").strip().lower() == "anime":
+            return {"ok": False, "error": "Anime search does not use TMDB. Search directly with the Anime category selected."}
         try:
             ref = tmdb_client.reference(media_type, tmdb_id)
         except tmdb_client.TmdbError as e:
@@ -2235,13 +2246,11 @@ class Api:
     # AUTOMATIC UPDATES
     # -------------------------------------------------------------------------
     @_guard
-    def update_check(self):
-        """Check stable releases only in an installed build; never in the source tree."""
-        if os.environ.get("WITDL_MANAGED_INSTALL") != "1":
-            return {"ok": False, "configured": False, "available": False,
-                    "error": "Release checks are disabled in development/source mode."}
+    def update_check(self, force=False):
+        """Check stable releases; a manual check can show a previously dismissed release again."""
         import updater
-        return updater.check_for_update(APP_VERSION, self.settings.get("update_dismissed_version", ""))
+        dismissed = "" if force else self.settings.get("update_dismissed_version", "")
+        return updater.check_for_update(APP_VERSION, dismissed)
 
     @_guard
     def update_dismiss(self, version):
@@ -2386,9 +2395,7 @@ class Api:
     # -------------------------------------------------------------------------
     @_guard
     def watchlist_list(self):
-        return {"ok": True, "items": self.watchlist_mgr.get_all(),
-                "background_checking": bool(self.watchlist_mgr.running),
-                "check_interval_sec": int(self.watchlist_mgr.check_interval_sec)}
+        return {"ok": True, "items": self.watchlist_mgr.get_all()}
 
     @_guard
     def watchlist_add(self, item):
@@ -2412,11 +2419,8 @@ class Api:
         return {"ok": self.watchlist_mgr.update_settings(int(show_id), bool(auto_check), bool(auto_queue), quality_pref, audio_pref)}
 
     @_guard
-    def watchlist_clear_new(self, show_id, episode_keys=None):
-        ok = self.watchlist_mgr.clear_new_episodes(int(show_id), episode_keys)
-        item = self.watchlist_mgr.get_show(int(show_id)) if ok else None
-        return {"ok": bool(ok), "has_new": bool(item and item.get("new_episodes")),
-                "new_episodes": item.get("new_episodes", []) if item else []}
+    def watchlist_clear_new(self, show_id):
+        return {"ok": self.watchlist_mgr.clear_new_episodes(int(show_id))}
 
     # -------------------------------------------------------------------------
     # LIBRARY
@@ -2427,39 +2431,28 @@ class Api:
 
     @_guard
     def library_episodes(self, item_id):
-        return {"ok": True, "episodes": self.library_mgr.get_item_episodes(int(item_id))}
+        result = self.library_mgr.enrich_metadata(int(item_id), include_episode_titles=True)
+        if result.get("ok") is False:
+            return result
+        return {"ok": True, "episodes": self.library_mgr.get_item_episodes(int(item_id)),
+                "item": result.get("item"), "metadata_warning": result.get("warning", "")}
 
     @_guard
-    def library_history_title(self, source, show_id):
-        item = self.library_mgr.get_history_item(str(source), str(show_id))
-        return {"ok": bool(item), "item": item, "error": "This show is no longer in download history." if not item else ""}
+    def library_enrich_metadata(self, item_id, force=False):
+        return self.library_mgr.enrich_metadata(int(item_id), include_episode_titles=False, force=bool(force))
 
     @_guard
-    def library_history_episodes(self, source, show_id):
-        return {"ok": True, "episodes": self.library_mgr.get_history_item_episodes(str(source), str(show_id))}
+    def library_history_episodes(self, source, show_id, title="", media_type=""):
+        return self.library_mgr.enrich_history_metadata(str(source or ""), str(show_id or ""),
+                                                        str(title or ""), str(media_type or ""))
 
     @_guard
-    def library_set_poster(self, item_id, poster_url):
-        from urllib.parse import urlparse
-        parsed = urlparse(str(poster_url or ""))
-        allowed_host = parsed.netloc == tmdb_client.IMG_HOST or parsed.netloc == "witanime.site" or parsed.netloc.endswith(".witanime.site")
-        if parsed.scheme != "https" or not allowed_host:
-            return {"ok": False, "error": "Only trusted TMDB or WitAnime poster URLs can be saved."}
-        try:
-            numeric_id = int(item_id)
-        except (TypeError, ValueError):
-            return {"ok": False, "error": "This Library title cannot store a poster."}
-        item = next((x for x in self.library_mgr.get_items() if int(x["id"]) == numeric_id), None)
-        if not self.library_mgr.set_poster(numeric_id, str(poster_url)):
-            return {"ok": False, "error": "Could not save this poster."}
-        if item and item.get("history_source") and item.get("history_show_id"):
-            db.set_download_history_poster(item["history_source"], item["history_show_id"], str(poster_url),
-                                            item.get("category") or "")
-        return {"ok": True}
+    def library_delete_episode(self, item_id, episode_id):
+        return self.library_mgr.delete_episode(int(item_id), int(episode_id))
 
     @_guard
     def library_set_category(self, item_id, category):
-        return {"ok": self.library_mgr.set_category(int(item_id), str(category))}
+        return self.library_mgr.set_category(int(item_id), str(category or "auto"))
 
     @_guard
     def library_scan(self, folders=None, category="auto"):
@@ -2472,28 +2465,23 @@ class Api:
             # user changed dir/dir_idx in Settings, leaving the Library scanning the
             # wrong (usually empty) folders.
             folder_specs = []
-            seen = {}
+            by_path = {}
 
             def add_folder(path, folder_category="auto"):
                 path = str(path or "").strip()
                 if not path:
                     return
                 key = os.path.normcase(os.path.abspath(os.path.expanduser(path)))
-                category_hint = str(folder_category or "auto").lower()
-                if key in seen:
-                    existing = folder_specs[seen[key]]
-                    if existing["category"] != category_hint:
-                        # One physical destination can be shared by both download
-                        # sources. Preserve that ambiguity for per-show History or
-                        # path-based classification instead of letting Anime win
-                        # merely because it was inserted first.
-                        existing["category"] = "auto"
-                    return
-                seen[key] = len(folder_specs)
-                folder_specs.append({"path": path, "category": category_hint})
+                existing = by_path.get(key)
+                if existing is None:
+                    existing = {"path": path, "category": "auto"}
+                    by_path[key] = existing
+                    folder_specs.append(existing)
+                # Folder destinations are storage locations, not reliable media
+                # classifiers. Always let title metadata decide Anime vs TV.
 
-            add_folder(st.get("dir"), "anime")
-            add_folder(st.get("dir_idx"), "tv")
+            add_folder(st.get("dir"), "auto")
+            add_folder(st.get("dir_idx"), "auto")
 
             # Preserve explicitly customized extra library locations, but ignore
             # the factory defaults because current dir/dir_idx are authoritative.
@@ -2698,11 +2686,7 @@ class Api:
         ok = db.clear_download_history(source, show_id)
         if legacy_show_id and legacy_show_id != show_id:
             ok = db.clear_download_history(source, legacy_show_id) and ok
-        return {"ok": ok, "undoable": bool(ok)}
-
-    @_guard
-    def restore_show_history(self, source, show_id):
-        return {"ok": db.restore_download_history(source, show_id)}
+        return {"ok": ok}
 
     # -------------------------------------------------------------------------
     # NOTIFICATIONS

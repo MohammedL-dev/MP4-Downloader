@@ -86,3 +86,25 @@ class TestLibraryManager(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_legacy_demo_rows_are_hidden_without_deleting_database_data(tmp_path):
+    import db
+    from library_manager import LibraryManager
+
+    library_db = tmp_path / 'library.sqlite3'
+    db.init_db(library_db)
+    manager = LibraryManager(db_path=library_db, history_db_path=tmp_path / 'history.sqlite3')
+    conn = db.get_connection(library_db)
+    try:
+        conn.execute("INSERT INTO library_items (category,title,folder_path,is_demo,last_scanned) VALUES ('anime','Old sample','demo://library/old',1,1)")
+        conn.execute("INSERT INTO library_items (category,title,folder_path,is_demo,last_scanned) VALUES ('anime','Real title','/downloads/real',0,1)")
+        conn.commit()
+    finally:
+        conn.close()
+    assert [item['title'] for item in manager.get_items()] == ['Real title']
+    conn = db.get_connection(library_db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM library_items WHERE is_demo=1").fetchone()[0] == 1
+    finally:
+        conn.close()

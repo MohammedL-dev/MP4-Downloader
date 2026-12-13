@@ -71,3 +71,25 @@ The backend follow-up patch adds the data and behavior needed by the redesigned 
 - Python compile checks and `node --check ui/app.js`: passed.
 - The included sample databases were checked: Re:Zero resolves to its canonical title and saved poster, with episodes 1–6 marked downloaded earlier and episode 7 on disk; Ben 10 is classified as TV.
 - The complete test suite was not completed in this environment. Its Windows packaging test requires `winreg`, and a broader Linux run exceeded the available execution window. A real Windows WebView2 session and rebuilt installer remain to be smoke-tested on Windows.
+
+## General Library recognition correction (supersedes the earlier scanner-classification note)
+
+The previous backend follow-up still allowed scan-location/category hints to influence classification in some call paths and relied too much on History matching. The updated Library implementation removes directory-based category inference for automatic scans and resolves episodic series against TMDB metadata instead. Japanese-origin/language animation is categorized as Anime; other animated series and ordinary series are categorized as TV. A manual per-title override remains available.
+
+Filename recognition now handles common season/episode and anime release conventions. Episode-only prefixes are associated with a meaningful show folder, while files without a reliable show identity are skipped. This prevents release-site strings such as `E07 - [site] ...` from being stored as show names. A rescan cleans stale incorrect file associations.
+
+The Library title page now obtains episode titles from TMDB's TV season-details endpoint, caches them in the local Library database, and shows them alongside both on-disk and missing episode states. The filename remains the fallback when TMDB has no usable episode name. Future-dated episodes are excluded from the missing-download checklist until their air date.
+
+The user explicitly requested that title `111477` not be queried to obtain episode names. The new Library metadata module uses TMDB only; it does not use the 111477-specific index, parser, downloader, or plan files. TMDB's API is free for non-commercial use with attribution; the Help/About UI includes TMDB's required notice and a logo/link. Commercial use requires a separate license.
+
+### Files in this implementation update
+
+- `db.py`, `library_manager.py`, `library_metadata.py`, `app_backend.py`
+- `ui/app.js`, `ui/styles.css`
+- `tests/test_library_general_metadata.py`
+
+### Verification for this update
+
+- 28 focused tests passed.
+- Python compilation and JavaScript syntax checks passed.
+- A full-suite run and Windows WebView2/installer smoke test remain outstanding.
