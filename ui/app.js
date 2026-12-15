@@ -16,6 +16,13 @@ async function call(name, ...args) {
   try { return await window.pywebview.api[name](...args); }
   catch (e) { return { ok: false, error: 'The program could not be reached (' + (e && e.message || e) + ').' }; }
 }
+// Like call(), but a missing answer becomes a visible failure after `ms` instead of a spinner that never ends.
+async function callTimeout(name, ms, ...args) {
+  let timer;
+  const limit = new Promise(res => { timer = setTimeout(() => res({ ok: false, code: 'client_timeout',
+    error: 'This is taking longer than expected, so it was stopped. Try again, or search another way.' }), ms); });
+  try { return await Promise.race([call(name, ...args), limit]); } finally { clearTimeout(timer); }
+}
 function fmtSize(b) {
   if (!b) return '';
   const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0, v = b;
@@ -97,14 +104,15 @@ const S = {
          eps: [], sel: new Set(), summary: null, hint: '', spec: '', specNote: '', last: null, error: '', total: 0,
          subLangs: [], selTouched: false, loadTok: 0,
          tm: { phase: 'idle', q: '', results: [], animeResults: { tenrai: [], anilist: [], errors: [] }, catalogue: 'tmdb', ref: null, animeRef: null, error: '', tok: 0, helperId: 0, skipped: [], problem: '', related: null, relatedLoading: false, collectionSelected: [], collectionOnly: false } },
-  wit: { phase: 'idle', query: '', results: [], total: null, error: '', anime: null, opening: null, tok: 0, eps: [], sel: new Set(), spec: '', specNote: null, hint: 'Examples: 1-12 or 1,3,5-8', last: null, url: '', selTouched: false, related: null, relatedLoading: false, relatedToken: 0 },
+  wit: { phase: 'idle', query: '', mode: 'meta', provider: '', failover: false, relaxedFrom: '', fallbackNote: '', choice: null, resolving: null, slow: false, slowTimer: null, results: [], total: null, error: '', anime: null, opening: null, tok: 0, eps: [], sel: new Set(), spec: '', specNote: null, hint: 'Examples: 1-12 or 1,3,5-8', last: null, url: '', selTouched: false, related: null, relatedLoading: false, relatedToken: 0 },
   audio: {}, helper: null, handledHelper: 0, cooldowns: {},
   job: null, jobStarted: null, logSeq: 0, logText: '', lastStart: null, unseen: null, openWhy: new Set(), prevStatus: null,
   smartProfile: null, updateInfo: null,
   queue: [], watchlist: [], library: [], libraryCat: 'all', librarySearch: '', libraryMissingOnly: false,
   libraryScanning: false, libraryScanError: '', libraryScanProgress: null, libraryAutoScanAttempted: false, libraryRequestId: 0, libraryScanned: false,
   libraryInsights: new Map(), libraryInsightFailed: new Set(), libraryHistory: null, libraryPosters: null, libraryPosterMiss: new Set(), libraryEnrichRun: 0, libraryPosterRun: 0, libraryVisit: 0, libraryPosterBackoff: 0, libraryMetadataRun: 0, libraryMetadataFailed: new Set(), activeLibraryItem: null,
-  libraryTitleId: null, libraryTitleData: null, libraryTitleView: { season: null, filter: 'all', tab: 'episodes' }, libraryTitlePushed: false, libraryListScroll: 0,
+  libraryTitleId: null, libraryTitleData: null, libraryTitleView: { season: null, filter: 'all', tab: 'episodes' }, libraryTitlePushed: false, libraryListScroll: 0, libraryEpisodeSelection: new Set(),
+  libraryDownloadPending: false, libraryDownloadIntent: null,
   downloadActionPending: false, downloadActionMode: '',
   saveStatus: { state: 'saved', message: 'Saved' }, saveSeq: 0,
   wizardValidationSeq: 0, wizardValidation: { pending: false, valid: false, path: '' },
@@ -291,7 +299,7 @@ function setMainFb(msg, kind = 'info') {
 function updateMainSearchButton() {
   const btn = $('#mainSearchBtn'); if (!btn) return;
   const busy = S.source === 'wit'
-    ? S.wit.phase === 'searching'
+    ? (S.wit.phase === 'searching' || S.wit.resolving != null)
     : (S.idx.tm.phase === 'searching' || !!(S.helper && S.helper.running && S.helper.kind !== 'langs'));
   btn.disabled = busy && S.source !== 'wit';   // WitAnime: stay clickable so a new search can replace a slow one
   btn.innerHTML = busy ? '<span class="spinner"></span>Searching' : `${icon('search', 'sm')}Search`;
@@ -302,7 +310,8 @@ function updateMainSearchButton() {
     const W = S.wit, tm = S.idx.tm, helperBusy = !!(S.helper && S.helper.running && S.helper.kind !== 'langs');
     let message = '';
     if (S.source === 'wit') {
-      if (W.phase === 'searching') message = `Searching WitAnime for ${W.query}`;
+      if (W.resolving != null) message = `Finding ${(W.results[W.resolving] || {}).title || 'the anime'} on WitAnime`;
+      else if (W.phase === 'searching') message = `Searching ${W.mode === 'direct' ? 'WitAnime' : 'the anime database'} for ${W.query}`;
       else if (W.phase === 'results') message = `${W.results.length} results found for ${W.query}`;
       else if (W.phase === 'none') message = `No results found for ${W.query}`;
       else if (W.phase === 'failed') message = `Search failed: ${W.error}`;
@@ -407,46 +416,98 @@ function witSelectedHtml(a) {
       <div class="avail">${icon('circle-check', 'sm')}<span><b>${plural(a.count, 'episode')} available</b> &middot; ${range}.${more}</span></div>
     </div></div>`;
 }
+const WIT_SLOW_MS = 8000;
+function clearWitSlowTimer() { const W = S.wit; if (W.slowTimer) { clearTimeout(W.slowTimer); W.slowTimer = null; } W.slow = false; }
+function startWitSlowTimer(tok) {
+  const W = S.wit; if (W.slowTimer) clearTimeout(W.slowTimer); W.slow = false;
+  W.slowTimer = setTimeout(() => { if (tok === W.tok && (W.phase === 'searching' || W.resolving != null)) { W.slow = true; renderMainResults(); } }, WIT_SLOW_MS);
+}
+const recentSearches = () => (Array.isArray(S.st.wit_recent_searches) ? S.st.wit_recent_searches : []).filter(x => typeof x === 'string' && x.trim()).slice(0, 8);
+function rememberSearch(q) {
+  const list = [q, ...recentSearches().filter(x => x.toLowerCase() !== q.toLowerCase())].slice(0, 8);
+  set({ wit_recent_searches: list });
+}
+function witMetaCardHtml(c, i) {
+  const W = S.wit, busy = W.resolving === i, sub = c.romaji && c.romaji !== c.title ? c.romaji : '';
+  return `<button class="acard${busy ? ' busy' : ''}" data-act="witmeta" data-i="${i}" aria-label="Select ${esc(c.title)}${c.year ? `, ${esc(c.year)}` : ''}" ${W.resolving != null ? 'disabled' : ''} title="${esc(c.title)}">
+    <span class="poster"><span class="ph">${icon('film', 'xl')}</span>${c.poster ? `<img data-remote="${esc(c.poster)}" data-kind="${posterKind(c.poster)}" alt="">` : ''}${c.type ? `<span class="badge">${esc(c.type)}</span>` : ''}${busy ? '<span class="wait"><span class="spinner lg"></span></span>' : ''}</span>
+    <span class="ttl">${esc(c.title)}</span>
+    ${sub ? `<span class="orig" dir="auto">${esc(sub)}</span>` : ''}
+    <span class="meta">${c.year ? `<span>${esc(c.year)}</span>` : ''}${c.episodes ? `<span>${esc(plural(c.episodes, 'episode'))}</span>` : ''}${c.rating ? `<span class="rate">${icon('star', 'sm')}${Number(c.rating).toFixed(1)}<small>/10</small></span>` : ''}</span></button>`;
+}
+function witChoiceHtml(ch) {
+  const title = (ch.meta && ch.meta.title) || '', cands = ch.candidates || [];
+  return `<section class="panel wit-choice" aria-labelledby="witChoiceH">
+    <h3 id="witChoiceH">${ch.status === 'not_found' ? `We couldn’t find “${esc(title)}” on WitAnime` : `Which WitAnime page is “${esc(title)}”?`}</h3>
+    <p class="muted small">${esc(ch.message || '')}</p>
+    ${cands.length ? `<ul class="cand-list">${cands.map((c, i) => `<li><button class="btn cand" type="button" data-act="witchoose" data-i="${i}" aria-label="Use ${esc(c.title || c.slug)}${c.year ? `, ${esc(c.year)}` : ''}">
+      <span class="cand-title" dir="auto">${esc(c.title || c.slug)}</span>
+      <span class="muted small">${[c.type, c.year, `${Math.round((Number(c.score) || 0) * 100)}% match`].filter(Boolean).map(esc).join(' · ')}</span></button></li>`).join('')}</ul>` : ''}
+    <div class="cand-actions"><button class="btn" type="button" data-act="witchoicecancel">Back to Results</button><button class="btn" type="button" data-act="witdirect">Search WitAnime for “${esc(title)}”</button></div>
+  </section>`;
+}
 function renderWitResults(box) {
   const W = S.wit, busy = W.phase === 'searching';
   if (W.error && W.phase !== 'failed') setMainFb(W.error, 'warn');
+  if (W.choice) { box.innerHTML = witChoiceHtml(W.choice); return; }
+  const cancelBtn = `<button class="btn sm" type="button" data-act="witcancel">Cancel</button>`;
   if (busy) {
-    box.innerHTML = `<div class="panel loading"><span class="spinner lg"></span><div><div style="font-weight:600">Searching WitAnime...</div><div class="muted small">Looking for “${esc(W.query)}”</div></div></div>`;
-    return;
-  }
-  if (I.phase === 'finding') {
-    box.innerHTML = `<div class="panel loading"><span class="spinner lg"></span><div><div style="font-weight:600">Searching 111477...</div><div class="muted small">Matching “${esc(tm.q)}” against the selected title.</div></div></div>`;
+    box.innerHTML = `<div class="panel loading" role="status"><span class="spinner lg"></span><div style="flex:1;min-width:0"><div style="font-weight:600">Searching${W.mode === 'direct' ? ' WitAnime' : ''}…</div><div class="muted small">Looking for “${esc(W.query)}”.${W.slow ? ' This is taking longer than usual; you can cancel and try again.' : ''}</div></div>${cancelBtn}</div>`;
     return;
   }
   if (W.phase === 'results') {
+    const meta = W.mode === 'meta';
     const staleNote = W.stale ? `<div class="banner warn" style="margin:0 0 10px"><div class="b-txt"><div class="b-body">These are cached results. The site could not be reached right now.</div></div></div>` : '';
-    box.innerHTML = `${staleNote}<div class="muted small" style="margin:0 2px 10px">${plural(W.results.length, 'result')} for “${esc(W.query)}”. Click one to choose it.</div><div class="acards">${W.results.map(witCardHtml).join('')}</div>`;
+    const notes = [W.fallbackNote, meta && W.failover ? 'The main anime database did not answer, so these results come from AniList.' : '',
+      meta && W.relaxedFrom ? `Nothing matched “${W.relaxedFrom}” exactly; showing close matches.` : ''].filter(Boolean)
+      .map(t => `<div class="muted small" style="margin:0 2px 6px">${esc(t)}</div>`).join('');
+    const resolving = W.resolving != null ? `<div class="panel loading" role="status" style="margin-bottom:10px"><span class="spinner"></span><div style="flex:1;min-width:0"><div style="font-weight:600">Finding it on WitAnime…</div><div class="muted small">${esc((W.results[W.resolving] || {}).title || '')}${W.slow ? '. This is taking longer than usual.' : ''}</div></div>${cancelBtn}</div>` : '';
+    box.innerHTML = `${staleNote}${resolving}${notes}<div class="muted small" style="margin:0 2px 10px">${plural(W.results.length, 'result')} for “${esc(W.query)}”. ${meta ? 'Choose one and we’ll find its page on WitAnime.' : 'Click one to choose it.'}${meta ? ` <button class="btn ghost sm" type="button" data-act="witdirectsearch">Search WitAnime Directly</button>` : ''}</div><div class="acards">${W.results.map(meta ? witMetaCardHtml : witCardHtml).join('')}</div>`;
     loadPosters(); return;
   }
   if (W.phase === 'none') {
-    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('search', 'lg')}</div><h3>Nothing found for “${esc(W.query)}”</h3><p>Try fewer words or another spelling.</p></div>`; return;
+    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('search', 'lg')}</div><h3>Nothing found for “${esc(W.query)}”</h3><p>${W.mode === 'meta' ? 'Check the spelling, or search WitAnime directly, which knows its own titles.' : 'Try fewer words or another spelling.'}</p>${W.mode === 'meta' ? `<div style="margin-top:14px"><button class="btn" type="button" data-act="witdirectsearch">Search WitAnime Directly</button></div>` : ''}</div>`; return;
   }
   if (W.phase === 'failed') {
-    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('alert', 'lg')}</div><h3>The search did not work</h3><p>${esc(W.error)}</p><div style="margin-top:14px"><button class="btn" data-act="witretry">${icon('rotate', 'sm')}Try again</button></div></div>`; return;
+    box.innerHTML = `<div class="panel empty"><div class="ico">${icon('alert', 'lg')}</div><h3>The search did not work</h3><p>${esc(W.error)}</p><div style="margin-top:14px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap"><button class="btn" data-act="witretry">${icon('rotate', 'sm')}Try Again</button>${W.mode === 'meta' ? `<button class="btn" type="button" data-act="witdirectsearch">Search WitAnime Directly</button>` : ''}</div></div>`; return;
   }
-  box.innerHTML = '';
+  const recent = recentSearches();
+  box.innerHTML = recent.length ? `<section class="recent-searches" aria-label="Recent searches"><div class="muted small">Recent searches</div><div class="recent-row">${recent.map((q, i) => `<button class="recent-chip" type="button" data-act="witrecent" data-i="${i}">${esc(q)}</button>`).join('')}<button class="btn ghost sm" type="button" data-act="witclearrecent">Clear Recent Searches</button></div></section>` : '';
 }
-async function witSearch(forced) {
+async function witOpenAnime(a, ref) {
+  const W = S.wit;
+  if (!a.poster && ref && ref.poster) a.poster = ref.poster;
+  if (ref && (ref.provider_id || ref.mal_id || ref.anilist_id)) {
+    // provenance only: ids stay with the provider that issued them
+    a.metaRef = { provider: ref.provider || '', provider_id: String(ref.provider_id || ''), mal_id: ref.mal_id || 0, anilist_id: ref.anilist_id || 0 };
+  }
+  W.anime = a; W.choice = null; W.resolving = null; W.opening = null;
+  W.eps = (a.episodes && a.episodes.length) ? [...a.episodes] : Array.from({ length: a.count || (a.last - a.first + 1) }, (_, idx) => (a.first || 1) + idx);
+  W.sel = new Set(); W.selTouched = false;
+  W.spec = ''; W.specNote = null;
+  setWitUrl(a.watch_url);
+  await onShowSelected('wit');
+  toast(`${a.title}: ${plural(a.count, 'episode')} found.`, 'ok', 3200);
+}
+async function witSearch(forced, opts = {}) {
   const W = S.wit, q = typeof forced === 'string' ? forced.trim() : ($('#mainQuery').value || '').trim();
   if (!q) { W.error = 'Type an anime name or paste a link to search.'; W.phase = W.results.length ? 'results' : 'idle'; renderMainResults(); $('#mainQuery').focus(); return; }
-  setMainFb('');
+  const live = !!opts.live;
+  if (!live) setMainFb('');
   const parsedUrl = parseWitUrl(q);
   if (parsedUrl) {
+    if (live) return;
     if (parsedUrl.type === 'unknown_url') {
       W.phase = 'failed';
       W.error = 'That does not look like a WitAnime link. Please paste a valid WitAnime anime or episode link, or type a title to search.';
       renderMainResults(); return;
     }
-    const tok = ++W.tok;
-    Object.assign(W, { phase: 'searching', query: q, error: '', results: [], total: null, anime: null, opening: parsedUrl.slug });
-    set({ wit_query: q }); renderMainResults();
-    const r = await call('wit_open', parsedUrl.kind, parsedUrl.slug);
+    const tok = ++W.tok; clearWitSlowTimer();
+    Object.assign(W, { phase: 'searching', mode: 'direct', query: q, error: '', results: [], total: null, anime: null, opening: parsedUrl.slug, choice: null, resolving: null });
+    set({ wit_query: q }); renderMainResults(); startWitSlowTimer(tok);
+    const r = await callTimeout('wit_open', 45000, parsedUrl.kind, parsedUrl.slug);
     if (tok !== W.tok) return;
+    clearWitSlowTimer();
     W.opening = null;
     if (r.ok && r.anime) {
       const a = r.anime;
@@ -458,7 +519,7 @@ async function witSearch(forced) {
       setWitUrl(parsedUrl.type === 'watch' ? parsedUrl.url : a.watch_url);
       await onShowSelected('wit');
       toast(`${a.title}: ${plural(a.count, 'episode')} available.`, 'ok', 3200);
-    } else if (parsedUrl.type === 'watch' && parsedUrl.slug) {
+    } else if (parsedUrl.type === 'watch' && parsedUrl.slug && r.code !== 'client_timeout') {
       const maxEp = Math.max(parsedUrl.ep || 1, 12);
       const fallbackAnime = { title: prettySlug(parsedUrl.slug), slug: parsedUrl.slug, first: 1, last: maxEp, count: maxEp,
         episodes: Array.from({ length: maxEp }, (_, i) => i + 1), watch_url: parsedUrl.url, info: {}, genres: [] };
@@ -474,11 +535,35 @@ async function witSearch(forced) {
     }
     return;
   }
-  const tok = ++W.tok;
-  Object.assign(W, { phase: 'searching', query: q, error: '', results: [], total: null, anime: null, opening: null });
-  set({ wit_query: q }); renderMainResults();
-  const r = await call('wit_search', q);
+  // As-you-type search: never replaces what is on screen with a spinner and never reports an error.
+  if (live && (W.phase === 'searching' || W.resolving != null || W.choice || hasActiveShow())) return;
+  let direct = !!opts.direct;
+  const tok = ++W.tok; clearWitSlowTimer();
+  if (!live) {
+    Object.assign(W, { phase: 'searching', mode: direct ? 'direct' : 'meta', query: q, error: '', results: [], total: null, anime: null,
+      opening: null, choice: null, resolving: null, failover: false, relaxedFrom: '', fallbackNote: '', stale: false });
+    set({ wit_query: q }); renderMainResults(); startWitSlowTimer(tok);
+  }
+  if (!direct) {
+    const r = await callTimeout('wit_find', 25000, q, live);
+    if (tok !== W.tok) return;
+    if (r.ok) {
+      clearWitSlowTimer();
+      Object.assign(W, { mode: 'meta', query: q, results: r.results || [], provider: r.provider || '', failover: !!r.failover,
+        relaxedFrom: r.relaxed_from || '', fallbackNote: '', stale: false, error: '', total: null });
+      W.phase = W.results.length ? 'results' : 'none';
+      if (W.results.length && !live) rememberSearch(q);
+      renderMainResults(); return;
+    }
+    if (live) return;                              // quietly keep what is on screen
+    // The anime database did not answer: WitAnime's own search keeps the user moving.
+    direct = true;
+    Object.assign(W, { mode: 'direct', fallbackNote: 'The anime database did not answer, so this is WitAnime’s own search.' });
+    renderMainResults();
+  }
+  const r = await callTimeout('wit_search', 40000, q);
   if (tok !== W.tok) return;
+  clearWitSlowTimer();
   if (!r.ok) {
     W.phase = 'failed'; W.error = r.error || 'The search could not be completed.';
   } else {
@@ -489,24 +574,54 @@ async function witSearch(forced) {
     else if (r.status === 'parser_mismatch') { W.phase = 'failed'; W.error = 'The site layout may have changed. Try again later.'; }
     else W.phase = 'none';
     W.stale = !!(r._stale && W.results.length);
+    if (W.results.length) rememberSearch(q);
   }
   renderMainResults();
 }
+const debouncedWitLive = debounce(() => {
+  const q = ($('#mainQuery').value || '').trim();
+  if (S.source !== 'wit' || q.length < 3 || parseWitUrl(q) || /^https?:/i.test(q)) return;
+  if (q === S.wit.query && S.wit.phase !== 'failed') return;
+  witSearch(q, { live: true });
+}, 700);
 async function witPick(i) {
   const W = S.wit, c = W.results[i]; if (!c || W.opening) return;
-  const tok = ++W.tok; W.opening = c.slug; W.error = ''; renderMainResults();
-  const r = await call('wit_open', c.kind, c.slug);
+  const tok = ++W.tok; W.opening = c.slug; W.error = ''; renderMainResults(); startWitSlowTimer(tok);
+  const r = await callTimeout('wit_open', 45000, c.kind, c.slug);
   if (tok !== W.tok) return;
+  clearWitSlowTimer();
   W.opening = null;
   if (!r.ok) { W.error = r.error || 'Could not open this anime.'; renderMainResults(); toast(W.error, 'err', 6500); return; }
-  const a = r.anime; if (!a.poster && c.poster) a.poster = c.poster;
-  W.anime = a;
-  W.eps = (a.episodes && a.episodes.length) ? [...a.episodes] : Array.from({ length: a.count || (a.last - a.first + 1) }, (_, idx) => (a.first || 1) + idx);
-  W.sel = new Set(); W.selTouched = false;
-  W.spec = ''; W.specNote = null;
-  setWitUrl(a.watch_url);
-  await onShowSelected('wit');
-  toast(`${a.title}: ${plural(a.count, 'episode')} found.`, 'ok', 3200);
+  await witOpenAnime(r.anime, c);
+}
+// A metadata result was chosen: find its exact WitAnime page (cache, search variants, slug probes, browse filters).
+async function witPickMeta(i) {
+  const W = S.wit, meta = W.results[i]; if (!meta || W.resolving != null) return;
+  const tok = ++W.tok; W.resolving = i; W.error = ''; W.choice = null; renderMainResults(); startWitSlowTimer(tok);
+  const r = await callTimeout('wit_resolve', 75000, meta);
+  if (tok !== W.tok) return;
+  clearWitSlowTimer();
+  W.resolving = null;
+  if (r && r.ok && r.status === 'resolved' && r.anime) { await witOpenAnime(r.anime, meta); return; }
+  if (r && r.ok && (r.status === 'ambiguous' || r.status === 'not_found')) {
+    W.choice = { meta, status: r.status, message: r.message || '', candidates: r.candidates || [] };
+    renderMainResults();
+    const first = $('#mainResults .cand') || $('#mainResults [data-act="witchoicecancel"]'); if (first) first.focus();
+    return;
+  }
+  W.error = (r && r.error) || 'Could not find this anime on WitAnime.';
+  renderMainResults(); toast(W.error, 'err', 6500);
+}
+// A recommendation takes exactly the same road as a search result: through the resolver, with its provider id.
+function witResolveRecommendation(m) {
+  const W = S.wit, fromAnilist = /anilist/i.test(String(m.source || '')) && !/tenrai|myanimelist/i.test(String(m.source || ''));
+  const meta = { provider: fromAnilist ? 'anilist' : 'tenrai', provider_id: String(fromAnilist ? (m.anilist_id || '') : (m.mal_id || '')),
+    mal_id: m.mal_id || 0, anilist_id: m.anilist_id || 0, title: m.title, titles: [m.title], year: m.year || 0, poster: m.poster || '', rating: m.rating || null };
+  clearActiveShow(false);
+  const q = $('#mainQuery'); if (q) q.value = m.title;
+  clearWitSlowTimer();
+  Object.assign(W, { phase: 'results', mode: 'meta', query: m.title, results: [meta], error: '', choice: null, resolving: null, failover: false, relaxedFrom: '', fallbackNote: '' });
+  return witPickMeta(0);
 }
 
 // ---------------------------------------------------------------------------------------- 111477: search
@@ -701,7 +816,15 @@ async function tmdbPickRelated(card) {
 }
 async function onHelperResult(res, hid) {
   const I = S.idx; if (!res) return;
-  if (res.cancelled) { I.phase = 'idle'; renderMainResults(); return; }
+  const libraryIntent = S.libraryDownloadIntent;
+  if (res.cancelled) {
+    if (libraryIntent && libraryIntent.source === 'idx' &&
+        (libraryIntent.helperId == null || libraryIntent.helperId === hid)) {
+      S.libraryDownloadIntent = null; S.libraryDownloadPending = false;
+      toast('The Library download request was cancelled. Nothing was queued.', 'warn');
+    }
+    I.phase = 'idle'; renderMainResults(); return;
+  }
   if (res.kind === 'match') {
     if (!I.tm.ref || I.tm.helperId !== hid) return;
     I.cands = res.candidates || []; I.tm.skipped = res.skipped_labels || []; I.tm.problem = res.problem || '';
@@ -714,6 +837,16 @@ async function onHelperResult(res, hid) {
     if (I.cands.length === 1 && I.cands[0].score >= 100) { await loadShow(I.cands[0].url); return; }
     I.phase = 'choose'; I.cand = 0; renderMainResults();
   } else if (res.kind === 'list') {
+    if (libraryIntent && libraryIntent.source === 'idx' &&
+        (libraryIntent.helperId == null || libraryIntent.helperId === hid)) {
+      if (res.error) {
+        S.libraryDownloadIntent = null; S.libraryDownloadPending = false;
+        I.phase = 'idle'; I.error = 'Could not read the saved 111477 source. ' + res.error;
+        renderMainResults(); toast(I.error, 'err', 6500); return;
+      }
+      await completeLibraryIndexDownload(libraryIntent, res);
+      return;
+    }
     if (res.error) { I.phase = 'idle'; I.error = 'Could not read that folder. ' + res.error; renderMainResults(); return; }
     I.show = res; I.movie = !!res.movie_mode; I.phase = 'ready'; I.error = '';
     const real = (res.seasons || []).filter(s => s.number >= 1);
@@ -729,6 +862,83 @@ async function loadShow(url) {
   renderMainResults();
   const r = await call('idx_load', url, S.st.browser || 'auto', !!S.st.show_browser);
   if (!r.ok) { S.idx.phase = 'idle'; S.idx.error = r.error; renderMainResults(); toast(r.error, 'err'); }
+  return r;
+}
+
+async function completeLibraryIndexDownload(intent, showData) {
+  const I = S.idx;
+  try {
+    const versionsResult = await call('idx_versions', 'all', S.st.browser || 'auto', !!S.st.show_browser);
+    if (!versionsResult || versionsResult.ok !== true) {
+      throw new Error((versionsResult && versionsResult.error) || 'Could not list the available 111477 versions.');
+    }
+    const wanted = [...new Set((intent.keys || []).map(String))];
+    if (!wanted.length) throw new Error('No selected episodes were passed from the Library.');
+    const candidates = [];
+    const availableAnywhere = new Set();
+    for (const version of versionsResult.versions || []) {
+      const episodeResult = await call('idx_episodes', version.id);
+      if (!episodeResult || episodeResult.ok !== true) continue;
+      const eps = episodeResult.episodes || [];
+      const available = new Set(eps.filter(ep => ep.available !== false).map(ep => String(ep.key)));
+      available.forEach(key => availableAnywhere.add(key));
+      if (wanted.every(key => available.has(key))) candidates.push({ version, episodes: eps, absolute: !!episodeResult.absolute });
+    }
+    // Prefer one consistent release when it contains the full selection. The
+    // combined version is used only when no single release covers all selected keys.
+    const chosen = candidates.find(candidate => !candidate.version.combined) || candidates[0];
+    if (!chosen) {
+      const missing = wanted.filter(key => !availableAnywhere.has(key));
+      const labels = missing.length ? missing.map(key => {
+        const [season, episode] = key.split(':');
+        return `S${String(season || '1').padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
+      }).join(', ') : 'the selected episodes in one compatible release';
+      throw new Error(`The saved 111477 folder cannot provide ${labels}. No download was queued.`);
+    }
+
+    Object.assign(I, {
+      show: showData, movie: !!showData.movie_mode, phase: 'ready', error: '', scope: 'all',
+      versions: versionsResult.versions || [], vid: chosen.version.id, eps: chosen.episodes,
+      absolute: !!versionsResult.absolute, total: Number(versionsResult.total_episodes) || chosen.episodes.length,
+      sel: new Set(wanted), selTouched: true, last: null,
+    });
+    S.source = 'idx';
+    I.tm.ref = { title: intent.title || showData.show, poster: intent.poster || '', year: intent.year || 0,
+      rating: intent.rating || '', overview: '' };
+    I.tm.q = intent.title || showData.show;
+    const query = $('#mainQuery');
+    if (query) query.value = intent.title || showData.show || '';
+    set({ source: 'idx', idx_query: intent.title || showData.show || '' });
+    await onShowSelected('idx');
+    renderAll();
+
+    const options = {
+      version_id: chosen.version.id, keys: wanted, dir: S.st.dir_idx,
+      naming: namingValue(), layout: S.st.idx_layout || 'flat',
+      links_only: !!S.st.idx_links_only, detailed: !!S.st.idx_detailed,
+      browser: S.st.browser || 'auto', show_browser: !!S.st.show_browser,
+      sub_langs: [...(S.idx.subLangs || [])], poster_url: intent.poster || '',
+      library_dedupe_key: intent.dedupeKey,
+    };
+    const queued = await call('queue_add_idx', options);
+    if (!queued || queued.ok !== true) throw new Error((queued && queued.error) || 'The selected episodes could not be added to the download queue.');
+
+    S.libraryDownloadIntent = null; S.libraryDownloadPending = false;
+    S.libraryEpisodeSelection.clear();
+    const queue = await call('queue_list');
+    if (queue && queue.ok) S.queue = queue.items || [];
+    toast(queued.created === false
+      ? 'These exact episodes are already in the download queue.'
+      : `Queued ${plural(wanted.length, 'selected episode')} from ${intent.title || showData.show}.`, 'ok', 4500);
+    await pollNow();
+    go('downloads');
+  } catch (error) {
+    S.libraryDownloadIntent = null; S.libraryDownloadPending = false;
+    I.phase = 'idle'; I.error = String(error && error.message || error);
+    renderMainResults();
+    toast(I.error, 'err', 7000);
+    if (S.screen === 'library') libRenderTitleList();
+  }
 }
 
 // ---------------------------------------------------------------------------------------- TMDB collections & recommendations
@@ -1764,6 +1974,112 @@ async function retryEpisodes(ids, button) {
     if (button && button.isConnected) { button.disabled = false; button.textContent = oldLabel || 'Retry'; }
   }
 }
+// ---- Queue: state machine labels, progress, and the portal "More Actions" menu ---------------------------------------
+// pending -> running -> completed | failed;  running/pending <-> paused;  any unfinished -> cancelled;
+// failed | cancelled | stopped -> retry. 'stopped' only means "interrupted by a restart" (resume it).
+const QUEUE_STATUS = {
+  pending: { label: 'Queued', cls: '' }, running: { label: 'Downloading', cls: 'accent' }, paused: { label: 'Paused', cls: 'warn' },
+  stopped: { label: 'Interrupted', cls: 'warn' }, needs_attention: { label: 'Needs attention', cls: 'warn' },
+  failed: { label: 'Failed', cls: 'err' }, cancelled: { label: 'Cancelled', cls: '' }, completed: { label: 'Completed', cls: 'ok' },
+};
+const QUEUE_UNFINISHED = ['pending', 'running', 'paused', 'stopped', 'needs_attention'];
+function fmtDuration(sec) {
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 60) return 'under a minute';
+  if (sec < 3600) return `${Math.round(sec / 60)} min`;
+  const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+// The backend stores a progress SNAPSHOT (counts, percent of the current file, speed, start time); older rows hold a number.
+function queueProgress(item) {
+  const p = item.progress && typeof item.progress === 'object' ? item.progress : null;
+  const c = (p && p.counts) || {}, total = Number(c.total) || 0, finished = (Number(c.completed) || 0) + (Number(c.skipped) || 0);
+  if (item.status === 'completed') return { pct: 100, text: total ? `${plural(total, 'episode')} downloaded` : 'Finished', eta: '' };
+  const cur = p && item.status === 'running' ? Math.max(0, Math.min(100, Number(p.percent) || 0)) / 100 : 0;
+  const frac = p ? (total ? Math.min(1, (finished + cur) / total) : cur) : Math.max(0, Math.min(1, (Number(item.progress) || 0) / 100));
+  const parts = [];
+  if (total) parts.push(`${finished} of ${plural(total, 'episode')}`);
+  if (item.status === 'running' && p && Number(p.speed) > 0) parts.push(`${Number(p.speed).toFixed(1)} MB/s`);
+  let eta = '';
+  if (item.status === 'running' && p && Number(p.started) > 0 && frac > 0.03 && frac < 1) {
+    eta = `about ${fmtDuration(((Date.now() / 1000 - Number(p.started)) * (1 - frac)) / frac)} left`;
+    parts.push(eta);
+  }
+  return { pct: Math.round(frac * 100), text: parts.join(' · '), eta };
+}
+function queueRowActions(item) {
+  const id = item.id, st = item.status, t = esc(item.title);
+  const btn = (act, label, extra = '') => `<button class="btn ghost sm ${extra}" type="button" data-act="${act}" data-id="${id}" aria-label="${label} ${t}">${label}</button>`;
+  const out = [];
+  if (st === 'running' || st === 'pending') out.push(btn('qpause', 'Pause'));
+  if (st === 'paused' || st === 'stopped') out.push(btn('qresume', 'Resume'));
+  if (st === 'failed' || st === 'cancelled' || st === 'needs_attention') out.push(btn('qretry', 'Retry'));
+  if (QUEUE_UNFINISHED.includes(st)) out.push(btn('qcancel', 'Cancel', 'danger'));
+  else out.push(btn('qremove', 'Remove', 'danger'));
+  if (QUEUE_UNFINISHED.includes(st)) out.push(`<button class="btn ghost sm queue-more-btn" type="button" data-act="qmenu" data-id="${id}" aria-haspopup="menu" aria-expanded="false" aria-label="More actions for ${t}">More Actions${icon('chevron-down', 'sm')}</button>`);
+  return out.join('');
+}
+const queueMenuState = { id: null, trigger: null };
+function ensureQueueMenu() {
+  let m = document.getElementById('queueMenu');
+  if (!m) {
+    m = document.createElement('div'); m.id = 'queueMenu'; m.className = 'queue-menu'; m.setAttribute('role', 'menu'); m.hidden = true;
+    m.addEventListener('keydown', onQueueMenuKey); document.body.appendChild(m);
+  }
+  return m;
+}
+function closeQueueMenu(returnFocus = true) {
+  const m = document.getElementById('queueMenu'); if (!m || m.hidden) return;
+  m.hidden = true; m.innerHTML = '';
+  const t = queueMenuState.trigger && queueMenuState.trigger.isConnected ? queueMenuState.trigger
+    : (queueMenuState.id != null ? document.querySelector(`[data-act="qmenu"][data-id="${queueMenuState.id}"]`) : null);
+  if (t) { t.setAttribute('aria-expanded', 'false'); if (returnFocus) t.focus({ preventScroll: true }); }
+  queueMenuState.id = null; queueMenuState.trigger = null;
+}
+function openQueueMenu(trigger) {
+  const item = (S.queue || []).find(x => String(x.id) === String(trigger.dataset.id)); if (!item) return;
+  if (queueMenuState.id != null && String(queueMenuState.id) === String(item.id)) { closeQueueMenu(); return; }
+  closeQueueMenu(false);
+  const pend = (S.queue || []).filter(x => x.status === 'pending'), pi = pend.findIndex(x => x.id === item.id);
+  const entries = [];
+  if (item.status === 'pending') {
+    entries.push({ act: 'qmove', label: 'Move Earlier', ic: 'arrow-up', dir: '-1', off: pi <= 0 });
+    entries.push({ act: 'qmove', label: 'Move Later', ic: 'arrow-down', dir: '1', off: pi === pend.length - 1 });
+  }
+  entries.push({ act: 'qremove', label: 'Remove From Queue', ic: 'x', danger: true });
+  const m = ensureQueueMenu();
+  m.setAttribute('aria-label', `Actions for ${item.title}`);
+  m.innerHTML = entries.map(e => `<button class="queue-menu-item${e.danger ? ' danger' : ''}" type="button" role="menuitem" tabindex="-1" data-act="${e.act}" data-id="${item.id}"${e.dir ? ` data-dir="${e.dir}"` : ''}${e.off ? ' disabled' : ''}>${icon(e.ic, 'sm')}${e.label}</button>`).join('')
+    + `<div class="queue-menu-note muted small">Removing only deletes the queue entry. Downloaded files stay on your disk.</div>`;
+  // Portal: the menu lives on <body>, so no scroll container or overflow can clip it; it flips above the button near the bottom edge.
+  m.hidden = false; m.style.visibility = 'hidden'; m.style.left = '0px'; m.style.top = '0px';
+  const r = trigger.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight, vw = window.innerWidth, vh = window.innerHeight, gap = 6, edge = 8;
+  const below = r.bottom + gap, above = r.top - gap - mh;
+  const top = (below + mh <= vh - edge) ? below : (above >= edge ? above : Math.max(edge, vh - mh - edge));
+  const left = Math.max(edge, Math.min(r.right - mw, vw - mw - edge));
+  m.style.left = `${left}px`; m.style.top = `${top}px`; m.style.visibility = 'visible'; m.dataset.placement = top < r.top ? 'above' : 'below';
+  trigger.setAttribute('aria-expanded', 'true');
+  queueMenuState.id = item.id; queueMenuState.trigger = trigger;
+  const first = m.querySelector('.queue-menu-item:not([disabled])'); if (first) first.focus({ preventScroll: true });
+}
+function onQueueMenuKey(e) {
+  const items = [...document.querySelectorAll('#queueMenu .queue-menu-item:not([disabled])')]; if (!items.length) return;
+  const i = items.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown') { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+  else if (e.key === 'Home') { e.preventDefault(); items[0].focus(); }
+  else if (e.key === 'End') { e.preventDefault(); items[items.length - 1].focus(); }
+  else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeQueueMenu(true); }
+  else if (e.key === 'Tab') { e.preventDefault(); closeQueueMenu(true); }
+}
+document.addEventListener('pointerdown', e => {
+  if (queueMenuState.id == null) return;
+  if (e.target.closest && (e.target.closest('#queueMenu') || e.target.closest('[data-act="qmenu"]'))) return;
+  closeQueueMenu(false);
+}, true);
+window.addEventListener('resize', () => closeQueueMenu(false));
+document.addEventListener('scroll', e => { if (queueMenuState.id != null && !(e.target.closest && e.target.closest('#queueMenu'))) closeQueueMenu(false); }, true);
+
 async function renderQueue() {
   const box = $('#queuePage');
   if (!box) return;
@@ -1777,14 +2093,14 @@ async function renderQueue() {
   updateDot();
   const items = S.queue || [];
   const failedN = items.filter(x => x.status === 'failed').length;
-  const doneN = items.filter(x => x.status === 'completed').length;
+  const doneN = items.filter(x => x.status === 'completed' || x.status === 'cancelled').length;
 
   let content = '';
   if (!items.length) {
     content = `<div class="panel empty"><div class="ico">${icon('list', 'lg')}</div><h3>Download Queue is Empty</h3><p>Choose a show on the Download page and click <b>Add to Queue</b> to queue multiple items.</p><div style="margin-top:14px"><button class="btn primary" data-act="nav" data-to="new">${icon('plus', 'sm')}Add Downloads</button></div></div>`;
   } else {
     content = `
-      <div class="panel" style="overflow-x:auto">
+      <div class="panel queue-panel">
         <table class="queue-table">
           <thead>
             <tr>
@@ -1799,21 +2115,23 @@ async function renderQueue() {
           </thead>
           <tbody>
             ${items.map((item, idx) => {
-              const pillCls = { pending: '', running: 'accent', completed: 'ok', failed: 'err', paused: 'warn', cancelled: '' }[item.status] || '';
-              const statusLabel = { pending: 'Waiting', running: 'Downloading', completed: 'Completed', failed: 'Failed', paused: 'Paused', cancelled: 'Cancelled' }[item.status] || 'Waiting';
-              const prog = Math.max(0, Math.min(100, Number(item.progress) || 0));
-              const isRun = item.status === 'running', isP = item.status === 'pending', isFail = item.status === 'failed';
+              const st = QUEUE_STATUS[item.status] || { label: String(item.status || 'Unknown'), cls: '' };
+              const pr = queueProgress(item);
+              const quiet = item.status === 'failed' || item.status === 'cancelled' ? ' quiet' : '';
+              const problem = (item.status === 'failed' || item.status === 'stopped' || item.status === 'needs_attention')
+                ? `<div class="queue-error" role="note"><span class="queue-error-lead">${item.status === 'failed' ? 'What went wrong:' : 'Note:'}</span> ${esc(item.error_text || (item.status === 'failed' ? 'No details were recorded. Retry it, or open Downloads to see the activity log.' : 'The app closed while this was downloading. Resume it to continue.'))}</div>` : '';
               return `<tr>
                 <td data-label="#" class="mono small">${idx + 1}</td>
                 <td data-label="Show / Title">
                   <div style="font-weight:600">${esc(item.title)}</div>
                   <div class="muted small">${esc(item.subtitle || '')}</div>
+                  ${problem}
                 </td>
                 <td data-label="Source"><span class="source-badge ${esc(item.source)}">${esc(item.source === 'wit' ? 'WitAnime' : '111477')}</span></td>
-                <td data-label="Status"><span class="pill ${pillCls}">${statusLabel}</span></td>
-                <td data-label="Progress" style="min-width:110px">
-                  <div class="bar sm" role="progressbar" aria-label="Download progress for ${esc(item.title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${prog}"><i style="width:${prog}%"></i></div>
-                  <div class="muted small" style="margin-top:2px">${prog}%</div>
+                <td data-label="Status"><span class="pill ${st.cls}">${esc(st.label)}</span></td>
+                <td data-label="Progress" style="min-width:150px">
+                  <div class="bar sm${quiet}" role="progressbar" aria-label="Download progress for ${esc(item.title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pr.pct}"><i style="width:${pr.pct}%"></i></div>
+                  <div class="muted small queue-prog-text">${pr.pct}%${pr.text ? ` · ${esc(pr.text)}` : ''}</div>
                 </td>
                 <td data-label="Priority">
                   <select class="select sm" data-act-change="qpriority" data-id="${item.id}" aria-label="Priority for ${esc(item.title)}" style="width:108px">
@@ -1823,17 +2141,7 @@ async function renderQueue() {
                   </select>
                 </td>
                 <td data-label="Actions" style="text-align:right">
-                  <div class="queue-primary-actions">
-                    ${isRun || isP ? `<button class="btn ghost sm" data-act="qpause" data-id="${item.id}" aria-label="Pause ${esc(item.title)}">Pause</button>` : ''}
-                    ${item.status === 'paused' ? `<button class="btn ghost sm" data-act="qresume" data-id="${item.id}" aria-label="Resume ${esc(item.title)}">Resume</button>` : ''}
-                    ${isFail ? `<button class="btn ghost sm" data-act="qretry" data-id="${item.id}" aria-label="Retry ${esc(item.title)}">Retry</button>` : ''}
-                    ${isRun || isP ? `<button class="btn ghost sm danger" data-act="qcancel" data-id="${item.id}" aria-label="Cancel ${esc(item.title)}">Cancel</button>` : ''}
-                    <details class="queue-more"><summary aria-label="More actions for ${esc(item.title)}">More</summary><div class="queue-more-menu">
-                      <button class="btn ghost sm" data-act="qmove" data-id="${item.id}" data-dir="-1" ${idx === 0 ? 'disabled' : ''}>${icon('arrow-up', 'sm')}Move earlier</button>
-                      <button class="btn ghost sm" data-act="qmove" data-id="${item.id}" data-dir="1" ${idx === items.length - 1 ? 'disabled' : ''}>${icon('arrow-down', 'sm')}Move later</button>
-                      ${!isRun ? `<button class="btn ghost sm danger" data-act="qremove" data-id="${item.id}">${icon('x', 'sm')}Remove</button>` : ''}
-                    </div></details>
-                  </div>
+                  <div class="queue-primary-actions">${queueRowActions(item)}</div>
                 </td>
               </tr>`;
             }).join('')}
@@ -1860,7 +2168,11 @@ async function renderQueue() {
     ${content}
   `;
   if (scroll) scroll.scrollTop = scrollTop;
-  if (focusInfo && focusInfo.act) {
+  if (queueMenuState.id != null) {            // the rows were rebuilt: re-attach the open menu or close it if its row is gone
+    const t = box.querySelector(`[data-act="qmenu"][data-id="${queueMenuState.id}"]`);
+    if (t) { queueMenuState.trigger = t; t.setAttribute('aria-expanded', 'true'); } else closeQueueMenu(false);
+  }
+  if (focusInfo && focusInfo.act && focusInfo.act !== 'qmenu') {
     const candidate = [...box.querySelectorAll('[data-act]')].find(el => el.dataset.act === focusInfo.act && (!focusInfo.id || el.dataset.id === focusInfo.id) && (!focusInfo.dir || el.dataset.dir === focusInfo.dir));
     if (candidate) candidate.focus({ preventScroll: true });
   }
@@ -2518,6 +2830,7 @@ function openLibraryTitle(itemId, fromHistory = false, historyOrigin = false) {
   ++libNavSeq;
   S.libraryTitleData = null;
   S.libraryTitleView = { season: null, filter: 'all', tab: 'episodes' };
+  S.libraryEpisodeSelection = new Set();
   if (!fromHistory) libPushTitleEntry(item.id);
   $('#libTitlePage').innerHTML = libTitleShellHtml(item);
   libShowPane(true);
@@ -2588,9 +2901,11 @@ function libTitleShellHtml(item) {
 // Everything in the hero that depends on what was found on disk. `ins` is the gap analysis (series), `files` the movie files.
 function libRatingText(value, scale = 10) {
   if (S.st.show_ratings === false || value == null || !Number.isFinite(Number(value)) || Number(value) <= 0) return '';
-  const denominator = Number(scale) === 5 ? 5 : 10;
-  const source = denominator === 5 ? 'Tenrai / MyAnimeList episode poll score' : 'Anime/show rating';
-  return `<span class="lt-rating" title="${source} out of ${denominator}">★ ${Number(value).toFixed(1)}<small>/${denominator}</small></span>`;
+  // Ratings are always shown out of 10. A value that still carries a 5-point scale (not yet migrated) is doubled
+  // for display, keeping its decimals (4.5/5 -> 9.0/10).
+  const shown = Math.min(10, Number(scale) === 5 ? Number(value) * 2 : Number(value));
+  const source = Number(scale) === 5 ? 'Tenrai / MyAnimeList episode poll score, shown out of 10' : 'Rating out of 10';
+  return `<span class="lt-rating" title="${source}">★ ${shown.toFixed(1)}<small>/10</small></span>`;
 }
 function libPaintTitleHead(item, ins, files) {
   const movie = libIsMovie(item);
@@ -2809,6 +3124,7 @@ function libTitleBodyHtml(item, d) {
   const episodeHeading = v.tab === 'movies' ? 'Movies' : (multi && v.season != null ? `${libSeasonLabel(v.season)} episodes` : 'Episodes');
   return h + `<section class="lt-section" aria-labelledby="ltEpHead">
     <div class="section-head"><h2 id="ltEpHead">${esc(episodeHeading)}</h2><div class="count-badge" id="ltCount" role="status" aria-atomic="true"></div></div>
+    <div class="lt-bulkbar" id="ltBulkbar" role="toolbar" aria-label="Selected episode actions" hidden></div>
     ${seasonCtl || filterCtl ? `<div class="lt-controls">${seasonCtl}${v.tab === 'episodes' ? filterCtl : ''}</div>` : ''}
     ${v.tab === 'episodes' ? noFilesNote : ''}
     <ul class="lt-list" id="ltList" role="list"></ul>
@@ -2818,12 +3134,14 @@ function libTitleRowHtml(r, multi) {
   const no = `<span class="lt-ep-no">E${pad2(r.episode)}</span>`;
   const rating = libRatingText(r.rating, r.ratingScale);
   if (r.kind === 'have') {
-    return `<li class="lt-ep">${no}<span class="lt-ep-name" title="${esc(r.name)}">${esc(r.name || 'Episode file')}</span>${rating}
+    const selected = S.libraryEpisodeSelection.has(`${r.season}:${r.episode}`);
+    return `<li class="lt-ep lt-selectable${selected ? ' is-selected' : ''}"><label class="lt-row-select"><input type="checkbox" data-act="libtoggleepisode" data-season="${r.season}" data-episode="${r.episode}" aria-label="Select ${esc(libSeasonLabel(r.season))} episode ${r.episode}" ${selected ? 'checked' : ''}><span></span></label>${no}<span class="lt-ep-name" title="${esc(r.name || `Episode ${r.episode}`)}">${esc(r.name || `Episode ${r.episode}`)}</span>${rating}
       ${r.path ? `<button class="btn sm lib-play" type="button" data-act="playfile" data-path="${esc(r.path)}" aria-label="Play ${multi ? `${libSeasonLabel(r.season).toLowerCase()} ` : ''}episode ${r.episode}">${icon('play', 'sm')}Play</button>` : ''}
       ${r.path && r.episodeId != null ? `<button class="btn sm danger lib-delete" type="button" data-act="libdeleteepisode" data-episode-id="${r.episodeId}" data-episode-number="${r.episode}" aria-label="Delete episode ${r.episode} from disk" title="Delete file; keep its Library history">${icon('trash-2', 'sm')}Delete</button>` : ''}</li>`;
   }
   const [cls, ic, text, tip] = { fresh: ['info', 'info', 'Not downloaded yet', LIB_TIPS.fresh], earlier: ['', 'clock', 'Downloaded earlier', LIB_TIPS.earlier], unknown: ['', 'circle', 'No file found', LIB_TIPS.unknown], upcoming: ['', 'calendar-clock', 'Not aired yet', 'This episode has a future release date.'] }[r.kind];
-  return `<li class="lt-ep gap">${no}<span class="lt-ep-name">${r.name ? `<span class="lt-episode-title" title="${esc(r.name)}">${esc(r.name)}</span>` : ''}<span class="pill ${cls}" title="${esc(tip)}">${icon(ic, 'sm')}${text}</span></span>${rating}</li>`;
+  const selected = S.libraryEpisodeSelection.has(`${r.season}:${r.episode}`);
+  return `<li class="lt-ep gap lt-selectable${selected ? ' is-selected' : ''}"><label class="lt-row-select"><input type="checkbox" data-act="libtoggleepisode" data-season="${r.season}" data-episode="${r.episode}" aria-label="Select ${esc(libSeasonLabel(r.season))} episode ${r.episode}" ${selected ? 'checked' : ''}><span></span></label>${no}<span class="lt-ep-name"><span class="lt-episode-title" title="${esc(r.name || `Episode ${r.episode}`)}">${esc(r.name || `Episode ${r.episode}`)}</span><span class="pill ${cls}" title="${esc(tip)}">${icon(ic, 'sm')}${text}</span></span>${rating}</li>`;
 }
 // Re-draws only the rows and the count, so the season and filter controls keep keyboard focus.
 function libRenderTitleList() {
@@ -2868,6 +3186,16 @@ function libRenderTitleList() {
   if (count) count.textContent = `${have} on disk${gaps ? ` · ${gaps} not downloaded` : ''}${upcoming ? ` · ${upcoming} upcoming` : ''}`;
   list.innerHTML = shown.length ? shown.map(r => libTitleRowHtml(r, d.multi)).join('')
     : `<li class="lt-empty">${v.filter === 'gaps' ? 'Every released episode in this season is on disk.' : 'No episodes from this season are on disk.'}</li>`;
+  const visibleKeys = new Set(shown.map(r => `${r.season}:${r.episode}`));
+  S.libraryEpisodeSelection = new Set([...S.libraryEpisodeSelection].filter(key => visibleKeys.has(key)));
+  const selectedRows = shown.filter(r => S.libraryEpisodeSelection.has(`${r.season}:${r.episode}`));
+  const deletable = selectedRows.filter(r => r.kind === 'have' && r.path && r.episodeId != null).length;
+  const downloadable = selectedRows.filter(r => r.kind !== 'have' && r.kind !== 'upcoming').length;
+  const bulk = $('#ltBulkbar');
+  if (bulk) {
+    bulk.hidden = selectedRows.length === 0;
+    bulk.innerHTML = selectedRows.length ? `<span class="lt-bulk-count" role="status">${selectedRows.length} selected</span><button class="btn sm" type="button" data-act="libselectdownload" ${downloadable && !S.libraryDownloadPending ? '' : 'disabled'} title="${downloadable ? 'Queue the selected episodes for download' : 'Select episodes that are not on disk to download'}">${icon('download','sm')}${S.libraryDownloadPending ? 'Queuing…' : `Download${downloadable ? ` (${downloadable})` : ''}`}</button><button class="btn sm danger" type="button" data-act="libselectdelete" ${deletable ? '' : 'disabled'} title="${deletable ? `Delete ${deletable} selected files` : 'Select episodes that are on disk to delete files'}">${icon('trash-2','sm')}Delete${deletable ? ` (${deletable})` : ''}</button><button class="btn sm ghost" type="button" data-act="libselectclear">Cancel</button>` : '';
+  }
 }
 function libSetSeg(group, value) {
   if (!group) return;
@@ -3591,6 +3919,32 @@ const actions = {
   witcard: el => witPick(+el.dataset.i),
   witchange: () => clearActiveShow(),
   witretry: () => witSearch(),
+  witmeta: el => witPickMeta(+el.dataset.i),
+  witdirectsearch: () => { const W = S.wit, q = W.query || ($('#mainQuery').value || '').trim(); if (q) { const inp = $('#mainQuery'); if (inp) inp.value = q; witSearch(q, { direct: true }); } },
+  witcancel() {
+    const W = S.wit; ++W.tok; clearWitSlowTimer(); W.opening = null; W.resolving = null;
+    W.phase = W.results.length ? 'results' : 'idle'; renderMainResults();
+    const q = $('#mainQuery'); if (q) q.focus();
+    toast('Search cancelled.', '', 2200);
+  },
+  async witchoose(el) {
+    const W = S.wit, ch = W.choice, c = ch && (ch.candidates || [])[+el.dataset.i]; if (!c || el.dataset.pending === 'true') return;
+    el.dataset.pending = 'true'; el.disabled = true;
+    const tok = ++W.tok;
+    try {
+      const r = await callTimeout('wit_choose', 45000, ch.meta, c.kind || 'anime', c.slug);
+      if (tok !== W.tok) return;
+      if (!r || !r.ok) { toast((r && r.error) || 'Could not open that page.', 'err', 6500); return; }
+      await witOpenAnime(r.anime, ch.meta);
+    } finally { if (el.isConnected) { el.disabled = false; delete el.dataset.pending; } }
+  },
+  witchoicecancel() { S.wit.choice = null; renderMainResults(); },
+  witdirect() {
+    const W = S.wit, t = (W.choice && W.choice.meta && W.choice.meta.title) || W.query || '';
+    W.choice = null; const q = $('#mainQuery'); if (q) q.value = t; witSearch(t, { direct: true });
+  },
+  witrecent(el) { const t = recentSearches()[+el.dataset.i]; if (t) { const q = $('#mainQuery'); if (q) q.value = t; witSearch(t); } },
+  witclearrecent() { set({ wit_recent_searches: [] }); renderMainResults(); toast('Recent searches cleared.', '', 2200); },
   tmdbcard: el => tmdbPick(+el.dataset.i),
   animecard: el => animePick(el.dataset.provider, +el.dataset.i),
   animeretry: () => { const q = S.idx.tm.q; if (q) animeSearch(q); },
@@ -3601,7 +3955,7 @@ const actions = {
   collectionselected() { S.idx.tm.collectionOnly=true; renderTmdbRelated(); },
   relatedopen(el) { const m=(S.idx.tm.related && S.idx.tm.related.movies || [])[+el.dataset.i]; if(m) tmdbPickRelated(m); },
   recommendopen(el) { const m=(S.idx.tm.related && S.idx.tm.related.items || [])[+el.dataset.i]; if(m) tmdbPickRelated(m); },
-  witrecommendopen(el) { const m=(S.wit.related && S.wit.related.items || [])[+el.dataset.i]; if(m && m.title) { const title=m.title; clearActiveShow(false); $('#mainQuery').value=title; witSearch(title); } },
+  witrecommendopen(el) { const m = (S.wit.related && S.wit.related.items || [])[+el.dataset.i]; if (m && m.title) witResolveRecommendation(m); },
   recscroll(el) { const track=document.getElementById(el.dataset.track); if(track) track.scrollBy({left:(Number(el.dataset.dir)||1)*Math.max(240,track.clientWidth*.8),behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'}); },
   historyclearsearch() { S.history.search = ''; if ($('#historySearch')) $('#historySearch').value = ''; renderHistoryGroups(S.history.groups || []); const input = $('#historySearch'); if (input) input.focus(); },
   historyretry: () => renderHistory(),
@@ -3772,23 +4126,146 @@ const actions = {
   qmove(el) { const item = S.queue.find(x => String(x.id) === String(el.dataset.id)); return runQueueAction('queue_move', [el.dataset.id, +el.dataset.dir], el, item ? `${item.title} moved in the queue.` : 'Queue order updated.'); },
   qpause(el) { return runQueueAction('queue_pause', [el.dataset.id], el, 'Download paused.'); },
   qresume(el) { return runQueueAction('queue_resume', [el.dataset.id], el, 'Download resumed.'); },
-  qretry(el) { return runQueueAction('queue_retry', [el.dataset.id], el, 'Download added to the retry queue.'); },
+  qretry(el) { return runQueueAction('queue_retry', [el.dataset.id], el, 'Back in the queue. It will start when its turn comes.'); },
+  qmenu(el) { openQueueMenu(el); },
   async qcancel(el) {
     const item = S.queue.find(x => String(x.id) === String(el.dataset.id));
     if (item && item.status === 'running') {
-      const yes = await confirmDialog({ title: 'Cancel this download?', message: `Cancel ${item.title}? The current file may be incomplete; already completed episodes are kept.`, ok: 'Cancel download', danger: true });
+      const yes = await confirmDialog({ title: 'Cancel this download?', message: `Cancel ${item.title}? The file being downloaded may be incomplete; episodes that already finished are kept. The entry stays in the queue so you can retry it or remove it.`, ok: 'Cancel Download', danger: true });
       if (!yes) return;
     }
-    return runQueueAction('queue_cancel', [el.dataset.id], el, 'Download cancelled.');
+    return runQueueAction('queue_cancel', [el.dataset.id], el, 'Download cancelled. You can retry it or remove it from the queue.');
   },
-  qremove(el) { return runQueueAction('queue_remove', [el.dataset.id], el, 'Queue entry removed. Downloaded files are not deleted.'); },
+  async qremove(el) {
+    closeQueueMenu(false);
+    const item = S.queue.find(x => String(x.id) === String(el.dataset.id));
+    const running = item && item.status === 'running';
+    const yes = await confirmDialog({ title: 'Remove this from the queue?',
+      message: `${item ? item.title + ': ' : ''}${running ? 'The running download will be stopped and the entry removed. ' : 'The entry will be removed. '}Files that were already downloaded stay on your disk; only the queue entry is removed.`,
+      ok: 'Remove From Queue', danger: true });
+    if (!yes) return;
+    return runQueueAction('queue_remove', [el.dataset.id], el, 'Removed from the queue. Downloaded files were not deleted.');
+  },
   qretryall(el) { return runQueueAction('queue_retry_all', [], el, 'Failed downloads were queued for retry.'); },
   async qcleardone(el) {
-    const yes = await confirmDialog({ title: 'Clear finished queue entries?', message: 'This removes completed entries from the queue only. Downloaded files in your folders will not be deleted.', ok: 'Clear finished' });
-    if (yes) return runQueueAction('queue_clear', [], el, 'Finished queue entries cleared. Downloaded files were kept.');
+    const n = (S.queue || []).filter(x => x.status === 'completed' || x.status === 'cancelled').length;
+    const yes = await confirmDialog({ title: `Clear ${plural(n, 'finished entry', 'finished entries')}?`, message: 'This removes completed and cancelled entries from the queue only. Failed entries stay so you can retry them. Downloaded files in your folders are never deleted.', ok: 'Clear Finished' });
+    if (yes) return runQueueAction('queue_clear_finished', [false], el, 'Finished entries cleared. Downloaded files were kept.');
   },
 
   // Library
+  libtoggleepisode(el) {
+    const key = `${Number(el.dataset.season)}:${Number(el.dataset.episode)}`;
+    if (S.libraryEpisodeSelection.has(key)) S.libraryEpisodeSelection.delete(key); else S.libraryEpisodeSelection.add(key);
+    libRenderTitleList();
+  },
+  libselectclear() { S.libraryEpisodeSelection.clear(); libRenderTitleList(); },
+  async libselectdownload() {
+    if (S.libraryDownloadPending) return;
+    const item = S.activeLibraryItem, data = S.libraryTitleData;
+    if (!item || !data || !Array.isArray(data.rows)) return;
+    const selectedRows = data.rows.filter(row => S.libraryEpisodeSelection.has(`${row.season}:${row.episode}`));
+    const downloadable = selectedRows.filter(row => row.kind !== 'have' && row.kind !== 'upcoming');
+    if (!downloadable.length) { toast('Select one or more episodes that are not on disk.', 'info'); return; }
+
+    const source = String(item.history_source || (item.historyGroup && item.historyGroup.source) || '').toLowerCase();
+    const showId = String(item.history_show_id || (item.historyGroup && item.historyGroup.show_id) || '').trim();
+    if (!showId || !['wit', 'idx'].includes(source)) {
+      toast('This title has no saved download-source link. I cannot safely match its local episode numbers to a provider. Use Search in Download to identify the source first.', 'warn', 7000);
+      return;
+    }
+
+    S.libraryDownloadPending = true;
+    libRenderTitleList();
+    const selectedNumbers = downloadable.map(row => Number(row.episode)).filter(number => Number.isInteger(number) && number > 0);
+    try {
+      if (source === 'wit') {
+        const result = await call('library_queue_wit', showId, item.title || '', item.poster_url || '', selectedNumbers);
+        if (!result || result.ok !== true) throw new Error((result && result.error) || 'Could not queue the selected WitAnime episodes.');
+        const anime = result.anime || {};
+        const available = (anime.episodes || []).map(Number).filter(number => Number.isInteger(number) && number > 0);
+        if (!available.length || selectedNumbers.some(number => !available.includes(number))) {
+          throw new Error('WitAnime did not return the complete selected episode list. The request was not displayed as a completed hand-off.');
+        }
+        S.source = 'wit';
+        Object.assign(S.wit, {
+          phase: 'idle', query: anime.title || item.title || '', results: [], total: null, error: '',
+          anime, opening: null, eps: available, sel: new Set(selectedNumbers), selTouched: true,
+          spec: '', specNote: null, url: anime.watch_url || '',
+        });
+        S.history.downloadedKeys = new Set(); S.history.onDiskKeys = new Set();
+        const query = $('#mainQuery'); if (query) query.value = S.wit.query;
+        set({ source: 'wit', wit_query: S.wit.query, url: S.wit.url });
+        await fetchShowHistory();
+        renderAll();
+        renderStorageAndEpisodes();
+        S.libraryEpisodeSelection.clear();
+        S.libraryDownloadPending = false;
+        const queue = await call('queue_list');
+        if (queue && queue.ok) S.queue = queue.items || [];
+        toast(result.created === false
+          ? 'These exact episodes are already in the download queue.'
+          : `Queued ${plural(selectedNumbers.length, 'selected episode')} from ${anime.title || item.title}.`, 'ok', 4500);
+        await pollNow();
+        go('downloads');
+        return;
+      }
+
+      const keys = [...new Set(downloadable.map(row => `${Number(row.season) || 1}:${Number(row.episode)}`))];
+      if (keys.some(key => !/^\d+:\d+$/.test(key))) throw new Error('The selected season and episode numbers are invalid. Select them again.');
+      const normalizedDir = String(S.st.dir_idx || '').trim().replace(/[\\/]+$/, '').toLowerCase();
+      const dedupeKey = `library:idx:${encodeURIComponent(showId)}:${keys.slice().sort().join(',')}:${normalizedDir}`;
+      S.libraryDownloadIntent = {
+        source: 'idx', showId, title: item.title || '', poster: item.poster_url || '', year: item.year || 0,
+        rating: item.rating || '', keys, dedupeKey, helperId: null,
+      };
+      S.source = 'idx';
+      S.idx.tm.q = item.title || '';
+      S.idx.tm.ref = null;
+      Object.assign(S.idx, { phase: 'loading', error: '', show: null, movie: false, scope: null,
+        versions: [], vid: null, eps: [], sel: new Set(), selTouched: false, total: 0 });
+      const query = $('#mainQuery'); if (query) query.value = item.title || '';
+      set({ source: 'idx', idx_query: item.title || '' });
+      go('new');
+      S.libraryDownloadIntent.helperId = null;
+      const loadResult = await loadShow(showId);
+      if (!loadResult || loadResult.ok !== true) {
+        S.libraryDownloadIntent = null;
+        throw new Error((loadResult && loadResult.error) || 'Could not load the saved 111477 source.');
+      }
+      if (S.libraryDownloadIntent && S.libraryDownloadIntent.source === 'idx') {
+        S.libraryDownloadIntent.helperId = Number(loadResult.id) || null;
+      }
+    } catch (error) {
+      S.libraryDownloadIntent = null;
+      S.libraryDownloadPending = false;
+      if (S.screen === 'library') libRenderTitleList();
+      toast(String(error && error.message || error), 'err', 7000);
+    }
+  },
+  async libselectdelete() {
+    const item = S.activeLibraryItem;
+    if (!item || item.historyOnly) return;
+    const d = S.libraryTitleData;
+    const rows = (d && d.rows || []).filter(r => S.libraryEpisodeSelection.has(`${r.season}:${r.episode}`) && r.kind === 'have' && r.path && r.episodeId != null);
+    if (!rows.length) return;
+    const yes = await confirmDialog({ title: `Delete ${rows.length} selected episode files?`, message: `Delete ${rows.length} video files from disk? Their download records and Library history will be kept.`, ok: `Delete ${rows.length} files`, danger: true });
+    if (!yes) return;
+    const button = $('#ltBulkbar [data-act="libselectdelete"]');
+    if (button) { button.disabled = true; button.textContent = 'Deleting…'; }
+    const failures = [];
+    for (const row of rows) {
+      const result = await call('library_delete_episode', item.id, row.episodeId);
+      if (!result || result.ok !== true) failures.push(row.episode);
+    }
+    S.libraryEpisodeSelection.clear();
+    if (failures.length) toast(`Could not delete episode${failures.length === 1 ? '' : 's'} ${failures.join(', ')}. Other selected files were processed.`, 'err', 6500);
+    else toast(`${rows.length} episode files deleted. Download history was kept.`, 'ok');
+    const updated = await call('library_list', 'all', '');
+    if (updated && updated.ok) S.library = updated.items || [];
+    const fresh = libItemById(item.id) || item; S.activeLibraryItem = fresh;
+    await loadLibraryTitle(fresh, true); renderLibraryCards(libVisibleItems()); updateLibraryCount();
+  },
   async libscan() { return runLibraryScan(false); },
   async libdeleteepisode(el) {
     const item = S.activeLibraryItem;
@@ -4204,6 +4681,7 @@ function bindStatic() {
     setMainFb('');
     S.wit.error = ''; S.idx.error = '';
     updateMainSearchButton();
+    if (S.source === 'wit') debouncedWitLive();
   });
   on('#mainClearSearch', 'click', () => {
     const q = $('#mainQuery'); if (!q) return;
@@ -4286,6 +4764,9 @@ function bindStatic() {
 
   // Keyboard navigation for custom radio groups with a single tab stop.
   document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && S.libraryEpisodeSelection.size && libInTitle()) {
+      S.libraryEpisodeSelection.clear(); libRenderTitleList(); return;
+    }
     if (!['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
     const current = e.target;
     const g = current && current.closest ? current.closest('[role=radiogroup]') : null;
@@ -4387,7 +4868,7 @@ async function poll() {
       }
 
       const items = r.queue || [];
-      const sig = items.map(x => `${x.id}:${x.status}:${Math.round(x.progress || 0)}`).join('|');
+      const sig = items.map(x => { const q = queueProgress(x); return `${x.id}:${x.status}:${q.pct}:${q.text}`; }).join('|');
       if (sig !== lastQueueSig) {
         lastQueueSig = sig;
         S.queue = items;
@@ -4397,6 +4878,14 @@ async function poll() {
       if (prevQueueActive && active !== prevQueueActive) refreshCurrentHistory();
       prevQueueActive = active;
 
+      if (r.library_rev !== undefined && r.library_rev !== S.libraryRev) {
+        const first = S.libraryRev === undefined;
+        S.libraryRev = r.library_rev;
+        if (!first) {                                   // a download finished and the library was rescanned
+          resetLibraryCaches();
+          if (S.screen === 'library') renderLibrary().then(refreshOpenLibraryTitle);
+        }
+      }
       if (!!r.library_scanning !== S.libraryScanning) {
         const wasScanning = S.libraryScanning;
         S.libraryScanning = !!r.library_scanning;

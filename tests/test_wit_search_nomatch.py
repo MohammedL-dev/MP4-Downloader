@@ -41,6 +41,20 @@ class NoMatchSearch(unittest.TestCase):
                 wit_search.search("blocked query")
         self.assertTrue(calls and calls[0] is not None and calls[0] > time.time())
 
+    def test_http_200_cloudflare_challenge_uses_bounded_fallback(self):
+        challenge = "<html><title>Just a moment...</title><script>cf-chl</script></html>"
+        with patch("wit_search.requests.get", return_value=FakeResponse(200, challenge)), \
+             patch("wit_search._fetch_with_browser", return_value=NO_MATCH) as fallback:
+            result = wit_search.search("Parasyte")
+        self.assertEqual(result["results"], [])
+        fallback.assert_called_once()
+
+    def test_long_valid_keywords_are_not_rejected_by_length_heuristic(self):
+        html = "<html><body><div data-preview-card><a href=\"https://witanime.site/anime/parasyte\"><h3>Parasyte</h3></a></div></body></html>"
+        with patch("wit_search.fetch_html", return_value=html):
+            result = wit_search.search("Parasyte")
+        self.assertEqual(result["results"][0]["slug"], "parasyte")
+
 
 if __name__ == "__main__":
     unittest.main()

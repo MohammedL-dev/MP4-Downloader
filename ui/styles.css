@@ -1158,3 +1158,19 @@ input, textarea { caret-color: var(--accent); }
 
 /* Library header actions. */
 .lib-head-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+
+/* Library episode multi-select: checkboxes stay hidden until row hover/focus,
+   then remain visible for every row while selection mode is active. */
+.lt-bulkbar { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:0 0 10px; padding:9px 12px; border:1px solid var(--border); border-radius:var(--r-lg); background:var(--surface-2); }
+.lt-bulkbar[hidden] { display:none; }
+.lt-bulk-count { margin-right:auto; color:var(--text); font-size:13px; font-weight:650; font-variant-numeric:tabular-nums; }
+.lt-row-select { position:relative; flex:none; width:22px; height:22px; display:grid; place-items:center; margin-right:-7px; cursor:pointer; }
+.lt-row-select input { position:absolute; inset:0; width:22px; height:22px; margin:0; opacity:0; cursor:pointer; }
+.lt-row-select span { width:16px; height:16px; border:1.5px solid var(--border-strong); border-radius:4px; background:var(--surface); opacity:0; transform:scale(.92); transition:opacity .12s ease, transform .12s ease, background-color .12s ease, border-color .12s ease; }
+.lt-selectable:hover .lt-row-select span, .lt-selectable:focus-within .lt-row-select span,
+.lt-selectable.is-selected .lt-row-select span, #ltList:has(.lt-selectable.is-selected) .lt-row-select span { opacity:1; transform:scale(1); }
+.lt-row-select input:checked + span { background:var(--accent); border-color:var(--accent); }
+.lt-row-select input:checked + span::after { content:""; display:block; width:7px; height:4px; margin:4px 0 0 3px; border:solid white; border-width:0 0 2px 2px; transform:rotate(-45deg); }
+.lt-row-select input:focus-visible + span { opacity:1; outline:2px solid var(--focus); outline-offset:2px; }
+.lt-ep.is-selected { background:var(--accent-soft); }
+@media (prefers-reduced-motion: reduce) { .lt-row-select span { transition:none; } }

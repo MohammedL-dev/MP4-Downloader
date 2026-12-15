@@ -1,5 +1,7 @@
 """Offline regression tests for Tenrai/MAL and AniList anime metadata."""
 
+import pytest
+
 import library_metadata
 
 
@@ -208,8 +210,9 @@ def test_witanime_page_count_caps_combined_anime_timeline_and_keeps_episode_scor
     assert episodes[10]['episode_title'] == 'Break Time 11'
     assert episodes[11]['episode_title'] == 'Re:PETIT 1'
     assert episodes[18]['episode_title'] == 'Re:PETIT 8'
-    assert episodes[18]['rating'] == 4.4
-    assert episodes[18]['rating_scale'] == 5
+    # Tenrai episode polls are 0-5; the library stores every rating on the 10-point scale (4.4/5 -> 8.8/10).
+    assert episodes[18]['rating'] == pytest.approx(8.8)
+    assert episodes[18]['rating_scale'] == 10
     assert episodes[18]['metadata_source'] == 'tenrai_related'
 
 

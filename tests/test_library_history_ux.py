@@ -260,7 +260,10 @@ def test_witanime_season_title_selects_its_own_tenrai_entry_not_franchise_root(t
         result = manager.enrich_metadata(item_id, include_episode_titles=True)
     assert result['ok'] is True
     item = manager.get_item(item_id)
-    assert calls == [4, 1, 2, 3]
+    # The primary Witanime season is fetched first. Related franchise seasons
+    # are loaded in parallel, so their completion order is intentionally free.
+    assert calls[0] == 4
+    assert sorted(calls[1:]) == [1, 2, 3]
     assert item['tmdb_id'] == 0
     assert item['mal_id'] == 4
     assert item['season_count'] == 4

@@ -34,7 +34,7 @@ def get_connection(db_path=None) -> sqlite3.Connection:
     return conn
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 MIGRATIONS = {
     1: """
@@ -196,6 +196,29 @@ MIGRATIONS = {
     5: """
     -- Columns and metadata tables are added idempotently by _ensure_library_schema.
     """,
+    6: """
+    -- Title -> WitAnime page resolutions (wit_resolver). Keyed by the metadata provider's own id so one provider's
+    -- id is never mistaken for another's; the ids and how the page was found are kept as provenance.
+    CREATE TABLE IF NOT EXISTS wit_resolutions (
+        key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        title TEXT DEFAULT '',
+        year INTEGER DEFAULT 0,
+        kind TEXT DEFAULT 'anime',
+        slug TEXT NOT NULL,
+        url TEXT NOT NULL,
+        strategy TEXT DEFAULT '',
+        matched_query TEXT DEFAULT '',
+        score REAL DEFAULT 0,
+        ids_json TEXT DEFAULT '{}',
+        created_at REAL NOT NULL,
+        last_verified_at REAL NOT NULL,
+        hits INTEGER DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_wit_resolutions_slug ON wit_resolutions(slug);
+    """,
+    # 7 is a data migration (episode ratings -> 10-point scale); see _migrate_ratings_to_ten_point.
 }
 
 
@@ -284,9 +307,50 @@ def _ensure_library_schema(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "library_episode_metadata", "rating", "REAL DEFAULT NULL")
     _ensure_column(conn, "library_episode_metadata", "season_rating", "REAL DEFAULT NULL")
     _ensure_column(conn, "library_episode_metadata", "rating_scale", "REAL DEFAULT 10")
+    # The value and scale a provider originally gave, kept when a rating is converted so nothing is ever lost.
+    _ensure_column(conn, "library_episode_metadata", "rating_orig", "REAL DEFAULT NULL")
+    _ensure_column(conn, "library_episode_metadata", "rating_scale_orig", "REAL DEFAULT NULL")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_lib_ep_item ON library_episodes(item_id, season, episode)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_library_ep_meta_item ON library_episode_metadata(item_id, season, episode)")
     conn.execute("UPDATE library_items SET metadata_title = title WHERE COALESCE(tmdb_id, 0) > 0 AND COALESCE(metadata_title, '') = ''")
+
+
+def _migrate_ratings_to_ten_point(conn: sqlite3.Connection) -> int:
+    """One-time: store every episode rating on the 10-point scale. Returns how many rows were converted.
+
+    Tenrai/MyAnimeList episode scores are 0-5 poll averages (the app stored them with rating_scale = 5). Rows that
+    declare scale 5 are doubled. Rows written before the rating_scale column existed were back-filled with the column
+    default (10) although their value is still a 0-5 Tenrai score, so Tenrai rows at or below 5.0 are treated as 5-scale
+    too (a Tenrai episode score can never exceed 5). TMDB (0-10) and AniList-derived show scores (already /10) are not
+    touched. The original value and scale are written to rating_orig / rating_scale_orig first, so the change is
+    reversible, and the caller records a schema_migrations marker so it never runs twice.
+    """
+    converted = 0
+    rows = conn.execute(
+        "SELECT item_id, season, episode, rating, rating_scale, source FROM library_episode_metadata "
+        "WHERE rating IS NOT NULL AND rating_orig IS NULL"
+    ).fetchall()
+    for row in rows:
+        try:
+            value = float(row["rating"])
+        except (TypeError, ValueError):
+            continue
+        scale = row["rating_scale"]
+        try:
+            scale = float(scale) if scale is not None else 10.0
+        except (TypeError, ValueError):
+            scale = 10.0
+        source = str(row["source"] or "").lower()
+        five_point = scale == 5.0 or (source.startswith("tenrai") and scale == 10.0 and 0 < value <= 5.0)
+        new_value, new_scale = (round(min(10.0, value * 2.0), 2), 10.0) if five_point else (value, scale)
+        conn.execute(
+            "UPDATE library_episode_metadata SET rating_orig = ?, rating_scale_orig = ?, rating = ?, rating_scale = ? "
+            "WHERE item_id = ? AND season = ? AND episode = ?",
+            (value, scale, new_value, new_scale, row["item_id"], row["season"], row["episode"]),
+        )
+        if five_point:
+            converted += 1
+    return converted
 
 
 def init_db(db_path=None):
@@ -302,6 +366,9 @@ def init_db(db_path=None):
                     conn.executescript(MIGRATIONS[v])
                     conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);", (v, time.time()))
             _ensure_library_schema(conn)
+            if 7 not in applied:
+                _migrate_ratings_to_ten_point(conn)
+                conn.execute("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (7, ?);", (time.time(),))
             conn.commit()
         finally:
             conn.close()

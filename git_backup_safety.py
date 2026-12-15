@@ -24,6 +24,7 @@ ROOT_FILES = {
     "mediaserver_client.py", "profiles.py", "queue_manager.py", "security.py", "subtitle_manager.py",
     "tmdb_client.py", "tmdb_match.py", "unified_search.py", "updater.py", "watchlist_manager.py",
     "wit_search.py", "witanime_dl.py", "witanime_gui.py", "history_sync.py", "uninstaller.py", "requirements.txt",
+    "library_metadata.py", "ratings.py", "wit_resolver.py",
     "requirements-test.txt", "WitAnime Downloader.spec", "WitAnime-Downloader-Setup.spec",
     "apply_update.py",
     "git_backup_safety.py", "RELEASE_NOTES_v2.1.2.md", "cleanup-reviewed-orphans.ps1",

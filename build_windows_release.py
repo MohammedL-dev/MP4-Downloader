@@ -34,7 +34,7 @@ APP_SOURCE_FILES = (
     "index_core.py", "index_dl.py", "launcher.py", "library_manager.py", "library_metadata.py", "mediaserver_client.py",
     "profiles.py", "queue_manager.py", "security.py", "subtitle_manager.py", "tmdb_client.py",
     "tmdb_match.py", "unified_search.py", "updater.py", "watchlist_manager.py", "wit_search.py",
-    "witanime_dl.py", "witanime_gui.py", "history_sync.py",
+    "witanime_dl.py", "witanime_gui.py", "history_sync.py", "ratings.py", "wit_resolver.py",
 )
 UI_FILES = (
     "ui/index.html", "ui/app.js", "ui/styles.css", "ui/redesign.css", "ui/palettes.css",

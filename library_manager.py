@@ -20,6 +20,7 @@ from datetime import date
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import db
+import ratings
 
 logger = logging.getLogger("library_manager")
 
@@ -684,12 +685,21 @@ class LibraryManager:
                                      (item_id,)).fetchone()
                 episode_checked = float(fresh[0] or 0) if fresh else 0
                 episode_version = int(fresh[1] or 0) if fresh else 0
-                has_cache = conn.execute(
-                    "SELECT 1 FROM library_episode_metadata WHERE item_id = ? LIMIT 1", (item_id,)
-                ).fetchone() is not None
+                cache_stats = conn.execute(
+                    "SELECT COUNT(*) AS total, "
+                    "SUM(CASE WHEN trim(COALESCE(title,''))<>'' THEN 1 ELSE 0 END) AS named "
+                    "FROM library_episode_metadata WHERE item_id = ?",
+                    (item_id,),
+                ).fetchone()
+                cached_total = int(cache_stats["total"] or 0)
+                cached_named = int(cache_stats["named"] or 0)
+                cache_complete = cached_total > 0 and cached_named == cached_total
+                cache_ttl = 30 * 86400 if cache_complete else 86400
                 # Version 2 records the complete season endpoint, including future
                 # episodes. Older caches may have been truncated by earlier code.
-                if force or not has_cache or episode_version < 4 or now - episode_checked > 30 * 86400:
+                # A partial or title-empty cache is retried daily rather than being
+                # treated as complete for a month just because one row exists.
+                if force or not cached_total or episode_version < 4 or now - episode_checked > cache_ttl:
                     # Fetch the show's complete TMDB season list, not only seasons
                     # represented by files on disk. Otherwise a partial download
                     # (for example episodes 4-9) incorrectly becomes the whole show.
@@ -699,8 +709,12 @@ class LibraryManager:
                             conn.execute(
                                 "INSERT INTO library_episode_metadata (item_id, season, episode, title, air_date, rating, season_rating, source, updated_at) "
                                 "VALUES (?, ?, ?, ?, ?, ?, ?, 'tmdb', ?) ON CONFLICT(item_id, season, episode) DO UPDATE SET "
-                                "title = excluded.title, air_date = excluded.air_date, rating = excluded.rating, "
-                                "season_rating = excluded.season_rating, source = excluded.source, updated_at = excluded.updated_at",
+                                "title = CASE WHEN trim(COALESCE(excluded.title,''))<>'' THEN excluded.title ELSE library_episode_metadata.title END, "
+                                "air_date = CASE WHEN excluded.air_date<>'' THEN excluded.air_date ELSE library_episode_metadata.air_date END, "
+                                "rating = COALESCE(excluded.rating, library_episode_metadata.rating), "
+                                "season_rating = COALESCE(excluded.season_rating, library_episode_metadata.season_rating), "
+                                "source = CASE WHEN trim(COALESCE(excluded.title,''))<>'' THEN excluded.source ELSE library_episode_metadata.source END, "
+                                "updated_at = excluded.updated_at",
                                 (item_id, season, episode, metadata["title"], metadata.get("air_date", ""),
                                  metadata.get("rating"), metadata.get("season_rating"), now),
                             )
@@ -733,6 +747,27 @@ class LibraryManager:
         except (TypeError, ValueError):
             return None
         return round(number, 1) if number > 0 else None
+
+    @staticmethod
+    def _sibling_seasons_missing_titles(conn, item_id: int, item: Dict[str, Any], current_season: int) -> bool:
+        """True when a franchise season listed in the saved relations has no named episode in the metadata cache."""
+        try:
+            relations = json.loads(item.get("anime_relations_json") or "[]")
+        except (TypeError, ValueError):
+            return False
+        for relation in relations:
+            if not isinstance(relation, dict) or relation.get("kind") == "movie":
+                continue
+            season = int(relation.get("season_number") or 0)
+            if season <= 0 or season == int(current_season or 1):
+                continue
+            named = conn.execute(
+                "SELECT COUNT(*) FROM library_episode_metadata WHERE item_id=? AND season=? AND trim(COALESCE(title,''))<>''",
+                (item_id, season),
+            ).fetchone()[0]
+            if not named:
+                return True
+        return False
 
     @staticmethod
     def _season_number_from_text(value: str, available=None) -> Optional[int]:
@@ -829,9 +864,17 @@ class LibraryManager:
                     continue
                 title = self._clean_provider_episode_title(meta.get("title") or "", aliases)
                 conn.execute(
-                    "INSERT OR REPLACE INTO library_episode_metadata (item_id, season, episode, title, air_date, rating, season_rating, rating_scale, source, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (int(item_id), season, int(episode), title, meta.get("air_date") or "", meta.get("rating"),
-                     relation.get("rating"), meta.get("rating_scale") or 5, meta.get("source") or "tenrai", now),
+                    "INSERT INTO library_episode_metadata (item_id, season, episode, title, air_date, rating, season_rating, rating_scale, source, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id, season, episode) DO UPDATE SET "
+                    "title=CASE WHEN trim(COALESCE(excluded.title,''))<>'' THEN excluded.title ELSE library_episode_metadata.title END, "
+                    "air_date=CASE WHEN excluded.air_date<>'' THEN excluded.air_date ELSE library_episode_metadata.air_date END, "
+                    "rating=COALESCE(excluded.rating,library_episode_metadata.rating), "
+                    "season_rating=COALESCE(excluded.season_rating,library_episode_metadata.season_rating), "
+                    "rating_scale=COALESCE(excluded.rating_scale,library_episode_metadata.rating_scale), "
+                    "source=CASE WHEN trim(COALESCE(excluded.title,''))<>'' THEN excluded.source ELSE library_episode_metadata.source END, "
+                    "updated_at=excluded.updated_at",
+                    (int(item_id), season, int(episode), title, meta.get("air_date") or "", ratings.normalize_episode_meta(meta)["rating"],
+                     relation.get("rating"), 10, meta.get("source") or "tenrai", now),
                 )
 
     def enrich_anime_metadata(self, item_id: int, force: bool = False) -> Dict[str, Any]:
@@ -863,14 +906,28 @@ class LibraryManager:
             now = time.time()
             checked = float(item.get("anime_metadata_checked_at") or 0)
             anime_version = int(item.get("anime_metadata_version") or 0)
-            # Version 3 refreshes earlier partial caches once, including related
-            # seasons whose AniList entries did not include a MAL ID.
-            if not force and anime_version >= 3 and now - checked < 30 * 86400:
+            # A previous lookup could cache the show match/count but return no
+            # episode titles. Do not treat that empty timeline as a successful
+            # 30-day cache hit: retry Tenrai/AniList so uninstalled seasons can
+            # display their real episode names once the provider recovers.
+            cache_stats = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN trim(COALESCE(title,''))<>'' THEN 1 ELSE 0 END) AS named "
+                "FROM library_episode_metadata WHERE item_id=? AND season=1",
+                (int(item_id),),
+            ).fetchone()
+            cached_total = int(cache_stats["total"] or 0)
+            cached_named = int(cache_stats["named"] or 0)
+            expected_cached = int(item.get("total_episodes") or 0)
+            cache_complete = (cached_total > 0 and cached_named == cached_total and
+                              (expected_cached <= 0 or cached_total >= expected_cached))
+            cache_ttl = 30 * 86400 if cache_complete else 86400
+            if not force and anime_version >= 4 and cached_total and now - checked < cache_ttl:
                 return {"ok": True, "item": self.get_item(item_id), "metadata_updated": False,
                         "episode_titles_updated": False}
             resolved = library_metadata.resolve_anime(str(item.get("title") or ""), year=item.get("year") or None)
             if not resolved:
-                conn.execute("UPDATE library_items SET anime_metadata_checked_at=?, anime_metadata_version=3 WHERE id=?", (now, item_id))
+                conn.execute("UPDATE library_items SET anime_metadata_checked_at=?, anime_metadata_version=4 WHERE id=?", (now, item_id))
                 conn.commit()
                 return {"ok": True, "item": self.get_item(item_id), "metadata_updated": False,
                         "episode_titles_updated": False, "warning": "No confident AniList/Tenrai match was found."}
@@ -882,26 +939,32 @@ class LibraryManager:
             conn.execute(
                 "UPDATE library_items SET tmdb_id=0, mal_id=?, anilist_id=?, year=CASE WHEN ?>0 THEN ? ELSE year END, "
                 "rating=?, poster_url=CASE WHEN ?<>'' THEN ? ELSE poster_url END, metadata_source=?, "
-                "anime_relations_json=?, anime_metadata_checked_at=?, anime_metadata_version=3, metadata_checked_at=?, metadata_title=? WHERE id=?",
+                "anime_relations_json=?, anime_metadata_checked_at=?, anime_metadata_version=4, metadata_checked_at=?, metadata_title=? WHERE id=?",
                 (mal_id, int(resolved.get("anilist_id") or 0), int(resolved.get("year") or 0), int(resolved.get("year") or 0),
                  resolved.get("rating"), resolved.get("poster_url") or "", resolved.get("poster_url") or "",
                  resolved.get("metadata_source") or "anilist", json.dumps(resolved.get("relations") or [], ensure_ascii=False),
                  now, now, item.get("title") or "", item_id),
             )
-            conn.execute("DELETE FROM library_episode_metadata WHERE item_id=?", (item_id,))
             for number, meta in sorted(timeline.items()):
                 title = self._clean_provider_episode_title(meta.get("title") or "", aliases)
                 conn.execute(
                     "INSERT INTO library_episode_metadata (item_id, season, episode, title, air_date, rating, season_rating, rating_scale, source, updated_at) "
-                    "VALUES (?,1,?,?,?,?,?,?,?,?)",
-                    (item_id, int(number), title, meta.get("air_date") or "", meta.get("rating"), resolved.get("rating"),
-                     meta.get("rating_scale") or 5, meta.get("source") or "tenrai", now),
+                    "VALUES (?,1,?,?,?,?,?,?,?,?) ON CONFLICT(item_id, season, episode) DO UPDATE SET "
+                    "title=CASE WHEN trim(COALESCE(excluded.title,''))<>'' THEN excluded.title ELSE library_episode_metadata.title END, "
+                    "air_date=CASE WHEN excluded.air_date<>'' THEN excluded.air_date ELSE library_episode_metadata.air_date END, "
+                    "rating=COALESCE(excluded.rating,library_episode_metadata.rating), "
+                    "season_rating=COALESCE(excluded.season_rating,library_episode_metadata.season_rating), "
+                    "rating_scale=COALESCE(excluded.rating_scale,library_episode_metadata.rating_scale), "
+                    "source=CASE WHEN trim(COALESCE(excluded.title,''))<>'' THEN excluded.source ELSE library_episode_metadata.source END, "
+                    "updated_at=excluded.updated_at",
+                    (item_id, int(number), title, meta.get("air_date") or "", ratings.normalize_episode_meta(meta)["rating"], resolved.get("rating"),
+                     10, meta.get("source") or "tenrai", now),
                 )
             self._cache_anime_franchise_season_episodes(
                 conn, item_id, resolved.get("relations") or [], 1, aliases, now
             )
             conn.execute("UPDATE library_items SET total_episodes=CASE WHEN ?>0 THEN ? ELSE total_episodes END, "
-                         "episode_metadata_checked_at=?, episode_metadata_version=7 WHERE id=?",
+                         "episode_metadata_checked_at=?, episode_metadata_version=8 WHERE id=?",
                          (expected, expected, now, item_id))
             conn.commit()
             return {"ok": True, "item": self.get_item(item_id), "metadata_updated": True,
@@ -932,14 +995,27 @@ class LibraryManager:
             has_cached = conn.execute(
                 "SELECT 1 FROM library_episode_metadata WHERE item_id=? LIMIT 1", (item_id,)
             ).fetchone()
-            has_provider_episode_data = conn.execute(
-                "SELECT 1 FROM library_episode_metadata WHERE item_id=? AND source IN ('tenrai','tenrai_related') "
-                "AND (COALESCE(title,'')<>'' OR rating IS NOT NULL) LIMIT 1", (item_id,)
+            cached_season = max(1, int(item.get("anime_tmdb_season") or 1))
+            cache_stats = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN trim(COALESCE(title,''))<>'' THEN 1 ELSE 0 END) AS named "
+                "FROM library_episode_metadata WHERE item_id=? AND season=? "
+                "AND source IN ('tenrai','tenrai_related','anilist')",
+                (item_id, cached_season),
             ).fetchone()
-            # Good Tenrai episode data is refreshed monthly. If the provider could
-            # not supply episode metadata, retry daily instead of caching a miss for a month.
-            cache_ttl = 30 * 86400 if has_provider_episode_data else 86400
-            if not force and has_cached and version >= 7 and now - checked < cache_ttl:
+            cached_total = int(cache_stats["total"] or 0)
+            cached_named = int(cache_stats["named"] or 0)
+            expected_cached = int(item.get("total_episodes") or 0)
+            # Ratings alone are not episode-title metadata. Partial caches are
+            # refreshed daily; only a full named timeline receives the 30-day TTL.
+            cache_complete = (cached_total > 0 and cached_named == cached_total and
+                              (expected_cached <= 0 or cached_total >= expected_cached))
+            # The other seasons of the franchise are cached by the same run. A season whose fetch failed once (rate
+            # limit, network) has no titles and showed "Episode N" for ever, because only THIS season was checked.
+            if cache_complete and self._sibling_seasons_missing_titles(conn, item_id, item, cached_season):
+                cache_complete = False
+            cache_ttl = 30 * 86400 if cache_complete else 86400
+            if not force and has_cached and version >= 8 and now - checked < cache_ttl:
                 return {"ok": True, "item": self.get_item(item_id), "episode_titles_updated": False}
             slug = str(item.get("history_show_id") or "").strip()
             try:
@@ -999,6 +1075,10 @@ class LibraryManager:
             expected = expected_hint or catalogue_count or provider_count
             expected = max(0, min(int(expected), 500))
             tenrai_episodes = {n: meta for n, meta in tenrai_episodes.items() if 1 <= int(n) <= expected}
+            try:        # episodes Tenrai has no title for: AniList's streaming titles (never replaces a Tenrai title)
+                tenrai_episodes = library_metadata.fill_missing_titles_from_anilist(tenrai_episodes, anilist_id, expected)
+            except Exception:
+                logger.warning("AniList episode-title fallback failed", exc_info=True)
             tmdb_id = 0
             show_rating = (anime_meta or {}).get("rating") or self._rating_number(details.get("rating"))
             poster = str((selected_season or {}).get("poster") or (anime_meta or {}).get("poster_url") or details.get("poster") or "")
@@ -1028,20 +1108,26 @@ class LibraryManager:
             # numbering stays local to that entry; franchise seasons are listed
             # separately from AniList relations in the show detail page.
             conn.execute("UPDATE library_episodes SET season=? WHERE item_id=?", (franchise_season_number, item_id))
-            conn.execute("DELETE FROM library_episode_metadata WHERE item_id=?", (item_id,))
             for episode in range(1, expected + 1):
                 meta = tenrai_episodes.get(episode) or {}
                 episode_title = self._clean_provider_episode_title(meta.get("title") or "", episode_title_aliases)
                 conn.execute(
                     "INSERT INTO library_episode_metadata (item_id, season, episode, title, air_date, rating, season_rating, rating_scale, source, updated_at) "
-                    "VALUES (?,?, ?,?,?,?,?,?,?,?)",
-                    (item_id, franchise_season_number, episode, episode_title, meta.get("air_date") or "", meta.get("rating"), show_rating,
-                     int(meta.get("rating_scale") or 5), meta.get("source") or "tenrai", now),
+                    "VALUES (?,?, ?,?,?,?,?,?,?,?) ON CONFLICT(item_id, season, episode) DO UPDATE SET "
+                    "title=CASE WHEN trim(COALESCE(excluded.title,''))<>'' THEN excluded.title ELSE library_episode_metadata.title END, "
+                    "air_date=CASE WHEN excluded.air_date<>'' THEN excluded.air_date ELSE library_episode_metadata.air_date END, "
+                    "rating=COALESCE(excluded.rating,library_episode_metadata.rating), "
+                    "season_rating=COALESCE(excluded.season_rating,library_episode_metadata.season_rating), "
+                    "rating_scale=COALESCE(excluded.rating_scale,library_episode_metadata.rating_scale), "
+                    "source=CASE WHEN trim(COALESCE(excluded.title,''))<>'' THEN excluded.source ELSE library_episode_metadata.source END, "
+                    "updated_at=excluded.updated_at",
+                    (item_id, franchise_season_number, episode, episode_title, meta.get("air_date") or "", ratings.normalize_episode_meta(meta)["rating"], show_rating,
+                     10, meta.get("source") or "tenrai", now),
                 )
             self._cache_anime_franchise_season_episodes(
                 conn, item_id, anime_relations, franchise_season_number, episode_title_aliases, now
             )
-            conn.execute("UPDATE library_items SET episode_metadata_checked_at=?, episode_metadata_version=7 WHERE id=?",
+            conn.execute("UPDATE library_items SET episode_metadata_checked_at=?, episode_metadata_version=8 WHERE id=?",
                          (now, item_id))
             conn.commit()
             return {"ok": True, "item": self.get_item(item_id),
@@ -1126,8 +1212,8 @@ class LibraryManager:
                 episodes.append({"season_number": history_season_number, "episode_number": number, "is_missing": True,
                                  "is_future": False, "download_state": "downloaded_before" if downloaded else "not_downloaded",
                                  "file_path": "", "file_name": "", "episode_title": meta.get("title", ""),
-                                 "air_date": meta.get("air_date", ""), "rating": meta.get("rating"),
-                                 "rating_scale": meta.get("rating_scale", 5), "metadata_source": meta.get("source", "tenrai"),
+                                 "air_date": meta.get("air_date", ""), "rating": ratings.normalize_episode_meta(meta)["rating"],
+                                 "rating_scale": 10, "metadata_source": meta.get("source", "tenrai"),
                                  "season_rating": (anime_meta or {}).get("rating")})
         elif str(media_type or base.get("media_type") or "").lower() == "anime":
             try:
@@ -1148,8 +1234,8 @@ class LibraryManager:
                 episodes.append({"season_number": 1, "episode_number": number, "is_missing": True,
                                  "is_future": False, "download_state": "downloaded_before" if downloaded else "not_downloaded",
                                  "file_path": "", "file_name": "", "episode_title": meta.get("title", ""),
-                                 "air_date": meta.get("air_date", ""), "rating": meta.get("rating"),
-                                 "rating_scale": meta.get("rating_scale", 5), "metadata_source": "tenrai",
+                                 "air_date": meta.get("air_date", ""), "rating": ratings.normalize_episode_meta(meta)["rating"],
+                                 "rating_scale": 10, "metadata_source": "tenrai",
                                  "season_rating": (anime_meta or {}).get("rating")})
         else:
             for query in dict.fromkeys(str(q or "").strip() for q in queries if str(q or "").strip()):

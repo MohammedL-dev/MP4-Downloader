@@ -259,3 +259,33 @@ dialog::backdrop{background:rgba(14,10,6,.58)}
 .queue-table .btn.ghost.danger:hover:not(:disabled), .queue-more-menu .btn.ghost.danger:hover:not(:disabled) { background: var(--err-soft); }
 /* Watchlist cards carry actions under the poster: a slightly shorter poster keeps them on screen in a typical 800px-tall window. */
 .media-card.wl-card .poster { aspect-ratio: 3 / 4; }
+
+
+/* ---- Queue: portal menu, errors, progress text (tokens only) ---- */
+.queue-panel { overflow: visible; }
+.queue-menu { position: fixed; z-index: 60; display: flex; flex-direction: column; gap: 2px; min-width: 200px; max-width: min(320px, calc(100vw - 16px)); padding: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--shadow-3); }
+.queue-menu[hidden] { display: none; }
+.queue-menu-item { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 6px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.queue-menu-item:hover:not(:disabled), .queue-menu-item:focus-visible { background: var(--surface-2); }
+.queue-menu-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.queue-menu-item:disabled { opacity: .5; cursor: not-allowed; }
+.queue-menu-item.danger { color: var(--err); }
+.queue-menu-item.danger:hover:not(:disabled) { background: var(--err-soft); }
+.queue-menu-note { padding: 6px 10px 4px; border-top: 1px solid var(--border); margin-top: 4px; }
+.queue-error { margin-top: 6px; padding: 6px 9px; border-radius: 7px; background: var(--err-soft); color: var(--err); font-size: 12.5px; line-height: 1.4; overflow-wrap: anywhere; max-width: 52ch; }
+.queue-error-lead { font-weight: 650; }
+.queue-prog-text { margin-top: 2px; font-variant-numeric: tabular-nums; }
+.bar.quiet > i { opacity: .45; }
+.queue-more-btn { gap: 4px; }
+
+/* ---- WitAnime search: waiting, candidate list, recent searches ---- */
+.wit-choice h3 { margin: 0 0 6px; }
+.cand-list { list-style: none; margin: 12px 0; padding: 0; display: grid; gap: 8px; }
+.btn.cand { width: 100%; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 10px 12px; height: auto; white-space: normal; }
+.cand-title { font-weight: 600; overflow-wrap: anywhere; }
+.cand-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.recent-searches { margin: 4px 2px 0; }
+.recent-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
+.recent-chip { min-height: 32px; padding: 4px 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); font: inherit; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-chip:hover { background: var(--surface-2); }
+.recent-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

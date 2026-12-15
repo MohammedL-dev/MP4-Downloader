@@ -42,7 +42,7 @@ from mediaserver_client import MediaServerClient
 logger = logging.getLogger("app_backend")
 
 
-APP_VERSION = "2.1.7"
+APP_VERSION = "2.1.8"
 SETTINGS_PATH = Path(os.environ.get("WITDL_SETTINGS") or (APP_DIR / "settings.json"))
 SCRIPT_WIT = Path(os.environ.get("WITDL_ENGINE_WIT") or (APP_DIR / "witanime_dl.py"))
 SCRIPT_IDX = Path(os.environ.get("WITDL_ENGINE_IDX") or (APP_DIR / "index_dl.py"))
@@ -69,7 +69,7 @@ DEFAULTS = {
     "batch_size": 7,
     "minimum_free_disk_space_mb": 300,
     # WitAnime
-    "wit_query": "", "url": "", "wit_mode": "onward", "start": "", "end": "", "quality": "FHD", "allow_lower": False,
+    "wit_query": "", "wit_recent_searches": [], "url": "", "wit_mode": "onward", "start": "", "end": "", "quality": "FHD", "allow_lower": False,
     "server_checks": {k: (k not in ("mp4upload", "hexload")) for k in DEFAULT_PRIORITY},
     "server_priority": DEFAULT_PRIORITY, "parallel": 3, "unzip": True, "keep_zip": False,
     "links_only": False, "detailed": False, "show_browser": False, "browser": "auto",
@@ -820,7 +820,27 @@ class EngineProc:
         self.on_exit = on_exit
         self.feeder = LineFeeder(on_line, on_progress)
         self.killed = False
-        threading.Thread(target=self._read, daemon=True).start()
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+        threading.Thread(target=self._watch, daemon=True, name="EngineProcWatch").start()
+
+    def _watch(self):
+        """Report the exit as soon as the downloader process ends.
+
+        The reader only sees EOF when EVERY holder of the pipe is gone; a browser/ffmpeg child that outlives the
+        downloader would keep it open and the queue would never move on to the next item. So wait for the process
+        itself, give the reader a short grace period to drain its output, then finish."""
+        code = self.proc.wait()
+        self._reader.join(timeout=3.0)
+        for f in (self.proc.stdout, self.proc.stdin):
+            try:
+                f.close()
+            except Exception:
+                pass
+        try:
+            self.on_exit(code, self.killed)
+        except Exception as e:
+            logger.error("Engine exit handler failed: %s", e, exc_info=True)
 
     def _read(self):
         dec = codecs.getincrementaldecoder("utf-8")("replace")
@@ -835,13 +855,6 @@ class EngineProc:
                 self.feeder._newline()
         except Exception as e:
             self.feeder.on_line(f"[reader error] {e}")
-        code = self.proc.wait()
-        for f in (self.proc.stdout, self.proc.stdin):
-            try:
-                f.close()
-            except Exception:
-                pass
-        self.on_exit(code, self.killed)
 
     def send(self, text):
         try:
@@ -1086,7 +1099,8 @@ class Api:
         return {"ok": True, "job": job, "helper": helper, "audio": audio, "helper_log": self.helper_log[-40:],
                 "download_running": bool((job and job["status"] == "running") or (hasattr(self, "queue_mgr") and self.queue_mgr.active_proc)),
                 "cooldowns": cooldowns, "queue": queue_items, "active_queue_id": active_qid,
-                "library_scanning": lib_scanning, "notifications_count": notif_count}
+                "library_scanning": lib_scanning, "library_rev": getattr(self, "_library_rev", 0),
+                "notifications_count": notif_count}
 
     # -------------------------------------------------------------------------------- WitAnime start
     @_guard
@@ -1191,6 +1205,58 @@ class Api:
         except wit_search.SiteError as e:
             return {"ok": False, "error": str(e), "code": e.code}
         return {"ok": True, "anime": a}
+
+    @_guard
+    def wit_find(self, query, live=False):
+        """First search results for the WitAnime source, from ONE anime metadata API (Tenrai; AniList only as a
+        labelled failover). Choosing a result goes through wit_resolve. Never raises, never blocks indefinitely:
+        every provider call has its own timeout."""
+        import library_metadata
+        q = wit_search.clean_query(query)
+        if len(q) < 2:
+            return {"ok": False, "field": "query", "error": "Type at least two letters of an anime title."}
+        self.settings.update({"wit_query": q})
+        try:
+            r = library_metadata.search_anime_primary(q, allow_failover=not live)
+        except Exception as e:                                 # a provider bug must not become a hung spinner
+            return {"ok": False, "error": f"The anime database search failed: {e}", "code": "metadata_error"}
+        if r.get("unavailable"):
+            return {"ok": False, "code": "metadata_unavailable", "query": q,
+                    "error": "The anime databases could not be reached. You can still search WitAnime directly.",
+                    "details": r.get("errors", [])}
+        return {"ok": True, **r}
+
+    @_guard
+    def wit_resolve(self, meta):
+        """Resolve a metadata entry (a card from wit_find, or {title, aliases, year}) to the exact WitAnime page and
+        open it. status: resolved (with `anime`), ambiguous / not_found (with candidates for the user), or error."""
+        import wit_resolver
+        if not isinstance(meta, dict):
+            return {"ok": False, "error": "Choose an anime first."}
+        r = wit_resolver.resolve(meta)
+        out = {"ok": True, **{k: v for k, v in r.items() if k != "attempts"}, "attempts": r.get("attempts", [])[-12:]}
+        if r.get("status") == "resolved":
+            try:
+                out["anime"] = wit_search.load_anime(r.get("kind", "anime"), r["slug"])
+            except wit_search.SiteError as e:
+                if e.code == "notfound":                      # a stale cached page that vanished: resolve afresh next time
+                    wit_resolver.cache_touch(wit_resolver.cache_key(meta), delete=True)
+                return {"ok": False, "error": str(e), "code": e.code}
+        elif r.get("status") == "error":
+            out.update(ok=False)
+        return out
+
+    @_guard
+    def wit_choose(self, meta, kind, slug):
+        """The user picked one WitAnime page from the candidate list: remember it (provenance 'manual') and open it."""
+        import wit_resolver
+        try:
+            anime = wit_search.load_anime(kind, slug)
+        except wit_search.SiteError as e:
+            return {"ok": False, "error": str(e), "code": e.code}
+        if isinstance(meta, dict) and meta:
+            wit_resolver.remember_choice(meta, slug, kind)
+        return {"ok": True, "anime": anime}
 
     @_guard
     def wit_image(self, url):
@@ -1556,7 +1622,38 @@ class Api:
             getattr(tracker, "native_subtitles", []), getattr(tracker, "subtitle_plan", None)
         )
 
+    def _auto_refresh_library(self):
+        """Rescan the library folders after a download so new episodes show up without a manual rescan.
+
+        If a scan is already running it may have missed the new files, so wait for it and scan once more."""
+        if getattr(self, "_library_refresh_pending", False):
+            return
+        self._library_refresh_pending = True
+
+        def run():
+            try:
+                for _ in range(120):                          # wait up to ~2 min for a running scan
+                    if not self.library_mgr.scanning:
+                        break
+                    time.sleep(1.0)
+                res = self.library_scan()
+                if isinstance(res, dict) and res.get("ok"):
+                    time.sleep(0.5)
+                    while self.library_mgr.scanning:
+                        time.sleep(0.5)
+                self._library_rev = getattr(self, "_library_rev", 0) + 1
+            except Exception as ex:
+                logger.debug("Automatic library refresh failed: %s", ex)
+            finally:
+                self._library_refresh_pending = False
+
+        threading.Thread(target=run, daemon=True, name="LibraryAutoRefresh").start()
+
     def _on_download_complete(self, item):
+        try:
+            self._auto_refresh_library()
+        except Exception as e:
+            logger.debug("Could not schedule library refresh: %s", e)
         st = self.settings.snapshot()
         # 1. Add explicitly selected 111477 subtitles after queued downloads complete.
         # Older queue items may not have per-job language selections, so retain the
@@ -2284,9 +2381,8 @@ class Api:
     def queue_list(self):
         return {"ok": True, "items": self.queue_mgr.get_all()}
 
-    @_guard
-    def queue_add_wit(self, o):
-        """Add a WitAnime download job to persistent queue."""
+    def _add_wit_queue_item(self, o, dedupe_key=None):
+        """Create the existing WitAnime queue payload, optionally deduplicated."""
         m = URL_RE.search((o.get("url") or "").strip())
         if not m:
             return {"ok": False, "field": "url", "error": "Invalid WitAnime episode link."}
@@ -2296,7 +2392,7 @@ class Api:
             return {"ok": False, "field": "dir", "error": v["message"]}
         out_dir = str(Path(o["dir"]).expanduser() / slug)
         shown = " ".join(str(o.get("title") or "").split())[:200] or pretty_title(slug)
-        item_id = self.queue_mgr.add({
+        item = {
             "source": "wit",
             "media_type": "anime",
             "title": shown,
@@ -2304,10 +2400,19 @@ class Api:
             "poster_url": o.get("poster_url", ""),
             "quality_label": o.get("quality", "FHD"),
             "dest_dir": out_dir,
-            "priority": int(o.get("priority", 0)),
-            "payload": dict(o)
-        })
-        return {"ok": True, "id": item_id}
+            "priority": 0,
+            "payload": dict(o),
+        }
+        if dedupe_key:
+            item_id, created = self.queue_mgr.add_unique(item, dedupe_key)
+        else:
+            item_id, created = self.queue_mgr.add(item), True
+        return {"ok": True, "id": item_id, "created": created}
+
+    @_guard
+    def queue_add_wit(self, o):
+        """Add a WitAnime download job to persistent queue."""
+        return self._add_wit_queue_item(o, o.get("library_dedupe_key"))
 
     @_guard
     def queue_add_idx(self, o):
@@ -2339,7 +2444,7 @@ class Api:
         a = ver.sample().attrs
         qlabel = " ".join(x for x in (f"{a.resolution}p" if a.resolution else "", a.source, a.codec) if x)
         dest = str(base.joinpath(ic.safe_filename(plan["show"])))
-        item_id = self.queue_mgr.add({
+        queue_item = {
             "source": "idx",
             "media_type": "movie" if data.get("movie_mode") else "tv",
             "title": data["show"],
@@ -2349,33 +2454,56 @@ class Api:
             "dest_dir": dest,
             "priority": int(o.get("priority", 0)),
             "payload": {**o, "plan": plan, "native_subtitles": list(data.get("subtitles") or [])}
-        })
-        return {"ok": True, "id": item_id}
+        }
+        dedupe_key = o.get("library_dedupe_key")
+        if dedupe_key:
+            item_id, created = self.queue_mgr.add_unique(queue_item, str(dedupe_key))
+        else:
+            item_id, created = self.queue_mgr.add(queue_item), True
+        return {"ok": True, "id": item_id, "created": created}
+
+    def _queue_action(self, action, item_id):
+        """Apply a state-machine action and say WHY when it is refused (the UI shows this text)."""
+        item_id = int(item_id)
+        ok, message = self.queue_mgr.can(action, item_id)
+        if not ok:
+            return {"ok": False, "error": message, "code": "invalid_state"}
+        done = getattr(self.queue_mgr, action)(item_id)
+        return {"ok": True} if done else {"ok": False, "error": "The queue could not apply that change. Try again."}
 
     @_guard
     def queue_pause(self, item_id):
-        return {"ok": self.queue_mgr.pause(int(item_id))}
+        return self._queue_action("pause", item_id)
 
     @_guard
     def queue_resume(self, item_id):
-        return {"ok": self.queue_mgr.resume(int(item_id))}
+        return self._queue_action("resume", item_id)
 
     @_guard
     def queue_cancel(self, item_id):
-        return {"ok": self.queue_mgr.cancel(int(item_id))}
+        return self._queue_action("cancel", item_id)
 
     @_guard
     def queue_remove(self, item_id):
-        return {"ok": self.queue_mgr.remove(int(item_id))}
+        """Remove the queue ENTRY only. Downloaded files are never deleted."""
+        if not self.queue_mgr.remove(int(item_id)):
+            return {"ok": False, "error": "This queue entry no longer exists."}
+        return {"ok": True}
 
     @_guard
     def queue_retry(self, item_id):
-        return {"ok": self.queue_mgr.retry(int(item_id))}
+        return self._queue_action("retry", item_id)
 
     @_guard
     def queue_retry_all(self):
         count = self.queue_mgr.retry_all_failed()
         return {"ok": True, "retried": count}
+
+    @_guard
+    def queue_clear_finished(self, include_failed=False):
+        """Remove completed and cancelled entries (and failed ones when asked). Files on disk are untouched."""
+        count = self.queue_mgr.clear_finished(bool(include_failed))
+        return {"ok": True, "cleared": count}
 
     @_guard
     def queue_move(self, item_id, direction):
@@ -2445,6 +2573,74 @@ class Api:
     def library_history_episodes(self, source, show_id, title="", media_type=""):
         return self.library_mgr.enrich_history_metadata(str(source or ""), str(show_id or ""),
                                                         str(title or ""), str(media_type or ""))
+
+    @_guard
+    def library_queue_wit(self, show_id, title, poster_url, episodes):
+        """Queue the exact selected Library episodes for their saved WitAnime source."""
+        import wit_search
+
+        slug = str(show_id or "").strip()
+        requested = set()
+        try:
+            for value in episodes or []:
+                number = int(value)
+                if isinstance(value, bool) or number < 1 or (isinstance(value, float) and not value.is_integer()):
+                    raise ValueError
+                requested.add(number)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "The selected episode numbers are invalid. Select the episodes again."}
+        selected = sorted(requested)
+        if not selected:
+            return {"ok": False, "error": "Select at least one episode that is not on disk."}
+        if not slug or len(slug) > 201 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~%-]*", slug):
+            return {"ok": False, "error": "This Library title has no valid saved WitAnime source link."}
+
+        try:
+            anime = wit_search.load_anime("anime", slug)
+        except wit_search.SiteError as exc:
+            return {"ok": False, "error": f"Could not verify this title on WitAnime: {exc}"}
+        except Exception as exc:
+            logger.exception("Could not load WitAnime Library source %s", slug)
+            return {"ok": False, "error": f"Could not verify this title on WitAnime: {exc}"}
+
+        available = {int(number) for number in (anime.get("episodes") or []) if str(number).isdigit()}
+        unavailable = [number for number in selected if number not in available]
+        if unavailable:
+            joined = ", ".join(str(number) for number in unavailable[:12])
+            return {"ok": False, "error": f"WitAnime no longer lists selected episode(s) {joined}. No download was queued."}
+
+        st = self.settings.snapshot()
+        directory = str(st.get("dir") or DEFAULTS["dir"])
+        servers = dict(DEFAULTS["server_checks"])
+        servers.update(st.get("server_checks") or {})
+        priority = [server for server in (st.get("server_priority") or DEFAULT_PRIORITY) if server in DEFAULT_PRIORITY]
+        if not priority:
+            priority = list(DEFAULT_PRIORITY)
+        if not any(servers.get(server) for server in priority):
+            return {"ok": False, "error": "Turn on at least one WitAnime download server in Settings before queuing episodes."}
+
+        watch_url = str(anime.get("watch_url") or "").strip()
+        if not watch_url:
+            return {"ok": False, "error": "WitAnime did not provide a valid episode link. No download was queued."}
+        options = {
+            "url": watch_url, "slug": slug, "mode": "range", "start": selected[0], "end": selected[-1],
+            "episodes": selected, "quality": st.get("quality") or "FHD", "allow_lower": bool(st.get("allow_lower")),
+            "servers": servers, "title": str(anime.get("title") or title or "").strip(),
+            "priority": priority, "parallel": st.get("parallel", 3), "browser": st.get("browser", "auto"),
+            "unzip": bool(st.get("unzip", True)), "keep_zip": bool(st.get("keep_zip")),
+            "links_only": bool(st.get("links_only")), "detailed": bool(st.get("detailed")),
+            "show_browser": bool(st.get("show_browser")), "dir": directory,
+            "poster_url": str(poster_url or anime.get("poster") or ""),
+        }
+        normalized_dir = os.path.normcase(str(Path(directory).expanduser().resolve(strict=False)))
+        dedupe_key = "library:wit:" + json.dumps(
+            {"slug": slug, "episodes": selected, "dir": normalized_dir}, sort_keys=True, separators=(",", ":")
+        )
+        queued = self._add_wit_queue_item(options, dedupe_key)
+        if not queued.get("ok"):
+            return queued
+        queued.update({"anime": anime, "episodes": selected})
+        return queued
 
     @_guard
     def library_delete_episode(self, item_id, episode_id):
