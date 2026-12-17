@@ -42,7 +42,7 @@ from mediaserver_client import MediaServerClient
 logger = logging.getLogger("app_backend")
 
 
-APP_VERSION = "2.1.8"
+APP_VERSION = "2.1.9"
 SETTINGS_PATH = Path(os.environ.get("WITDL_SETTINGS") or (APP_DIR / "settings.json"))
 SCRIPT_WIT = Path(os.environ.get("WITDL_ENGINE_WIT") or (APP_DIR / "witanime_dl.py"))
 SCRIPT_IDX = Path(os.environ.get("WITDL_ENGINE_IDX") or (APP_DIR / "index_dl.py"))
